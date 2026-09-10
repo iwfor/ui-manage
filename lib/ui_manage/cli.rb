@@ -1923,6 +1923,7 @@ module UiManage
       end
 
       dev_by_mac = devs.each_with_object({}) { |d, h| h[d['mac']] = d['name'] || d['model'] }
+      vlan_by_id = with_client(client) { |c| c.networks }.to_h { |n| [n['_id'], n['vlan'] || 'untagged'] }
 
       sorted = if options[:ip]
         sta.sort_by { |c| ip_sort_key(c['ip']) }
@@ -1946,6 +1947,9 @@ module UiManage
           client_address(c, anon),
           anon.mac(c['mac']),
           wired ? 'wired' : 'wireless',
+          # A network with no tag is untagged; a client the controller
+          # reports on no network of its own is the one that reads '-'.
+          vlan_by_id[c['network_id']] || '-',
           via,
           wired ? '-' : (c['signal'] ? "#{c['signal']} dBm" : '-'),
           format_last_seen(c['last_seen'])
@@ -1953,7 +1957,7 @@ module UiManage
       end
 
       Formatter.table(
-        ['Name', 'IP', 'MAC', 'Type', 'Connected Via', 'Signal', 'Last Seen'],
+        ['Name', 'IP', 'MAC', 'Type', 'VLAN', 'Connected Via', 'Signal', 'Last Seen'],
         rows,
         title: "Clients (#{rows.size})",
         sort:  options[:sort]

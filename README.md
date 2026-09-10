@@ -63,7 +63,7 @@ Run `bin/ui-manage help` for the full command list, or
 | `identity` | Device name, serial, MAC, firmware, and other identifiers |
 | `cpu` / `memory` / `storage` | System health |
 | `gateway` | Internet (WAN) status |
-| `clients [PATTERN]` | Every wired/wireless client on the network; `--wired`/`--wireless` filters by connection type |
+| `clients [PATTERN]` | Every wired/wireless client on the network, with the VLAN each is on; `--wired`/`--wireless` filters by connection type |
 | `ports` | What's connected to each switch/gateway port |
 | `power` | PoE devices/ports and their power state; `--on`/`--off "DEVICE:PORT"` toggles a port |
 | `firewall` | Firewall rules |

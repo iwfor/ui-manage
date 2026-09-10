@@ -489,6 +489,23 @@ end
       assert_includes render(:clients, routes, vlan: 0), 'Untagged'
     end
 
+    # --- vlan column ----------------------------------------------------------
+
+    def test_clients_report_the_vlan_each_one_is_on
+      routes = {
+        'stat/sta'   => [{ 'name' => 'IoTBulb', 'network_id' => 'n2', 'mac' => 'aa:bb:cc:dd:ee:01' },
+                         { 'name' => 'Desktop', 'network_id' => 'n1', 'mac' => 'aa:bb:cc:dd:ee:02' },
+                         # A network the controller no longer has.
+                         { 'name' => 'Orphan',  'network_id' => 'gone', 'mac' => 'aa:bb:cc:dd:ee:03' }],
+        NETWORK_PATH => [{ '_id' => 'n1', 'name' => 'Default' }, { '_id' => 'n2', 'vlan' => 30 }]
+      }
+      rows = render(:clients, routes).lines.grep(/\|/)
+
+      assert_match(/IoTBulb.*\|\s+30\s+\|/,      rows.find { |r| r.include?('IoTBulb') })
+      assert_match(/Desktop.*\|\s+untagged\s+\|/, rows.find { |r| r.include?('Desktop') })
+      assert_match(/Orphan.*\|\s+-\s+\|/,         rows.find { |r| r.include?('Orphan') })
+    end
+
     # --- reserved addresses ---------------------------------------------------
 
     def test_clients_mark_an_address_the_client_is_reserved_at

@@ -467,7 +467,7 @@ message covers.
 
 ---
 
-## Phase 10 — Naming clients  ✅ done (2026-09-05)
+## Phase 10 — Naming clients  ✅ done (2026-09-05, VLAN column 2026-09-10)
 
 - [x] `client-set CLIENT --name NAME`, named for the `vlan-set` / `wlan-set`
       family rather than a bare `rename`, so per-client settings have a home
@@ -480,7 +480,11 @@ message covers.
 - [x] `clients` marks a reserved address with ` *` and prints a legend under
       the table when any row carries one; `/stat/sta` already reports
       `use_fixedip` and `fixed_ip`, so no extra request
-- [x] 7 new tests; README: "Naming a client"
+- [x] `clients` gained a VLAN column, from the same `networks` read the
+      `--vlan` filter already made (cached, so no second request when both
+      run). A network with no tag reads `untagged`; `-` is for a client on
+      a network the controller no longer has
+- [x] 8 new tests; README: "Naming a client"
 
 The mark goes on the address, not the client: a client sitting away from
 its reservation is left unmarked, because ` *` claims that *this address*
