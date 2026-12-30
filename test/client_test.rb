@@ -199,12 +199,11 @@ module UiManage
     def test_a_write_invalidates_the_cache
       transport = FakeTransport.new { FakeTransport.ok }
       client    = build_client(transport)
-      client.devices
-      client.set_port_poe(device: { '_id' => 'abc', 'port_overrides' => [] }, port_idx: 1, enabled: true)
-      client.devices
+      client.networks
+      client.update_network('n1', 'name' => 'IoT')
+      client.networks
 
-      assert_equal 3, transport.requests.size
-      assert_equal :put, transport.requests[1].method
+      assert_equal %i[get put get], transport.requests.map(&:method)
     end
 
     # --- degradation ----------------------------------------------------------
@@ -240,6 +239,27 @@ module UiManage
 
       assert_nil client.optional(:settings)
       assert_includes client.degradations[:settings], 'api.err.NoPermission'
+    end
+
+    # Anything but a list, read as an empty one, would say "none" about
+    # something that was never read.
+    def test_a_list_endpoint_that_answers_with_something_else_is_unavailable
+      null = { 'meta' => { 'rc' => 'ok' }, 'data' => nil }
+      [{}, { '_id' => 'x' }, null, { 'meta' => { 'rc' => 'ok' }, 'data' => { 'a' => 1 } }].each do |odd|
+        reads = Client::NETWORK_ENDPOINTS.keys + Client::V2_ENDPOINTS.keys + %i[alarms events ips_events rogue_aps admins site_stats os_users]
+        reads.each do |name|
+          client = build_client(FakeTransport.new { FakeTransport.bare(odd) })
+          error  = assert_raises(Client::EndpointUnavailable, "#{name} with #{odd}") { client.public_send(name) }
+          assert_includes error.message, 'not a list'
+        end
+      end
+    end
+
+    def test_a_write_may_answer_with_a_bare_object
+      client = build_client(FakeTransport.new { FakeTransport.bare({ '_id' => 'n1' }) })
+
+      assert_equal({ '_id' => 'n1' }, client.create_firewall_zone('name' => 'X'))
+      client.delete_network('n1')
     end
 
     def test_optional_does_not_swallow_a_genuine_api_error
@@ -397,7 +417,9 @@ module UiManage
     end
 
     def test_login_falls_back_to_the_csrf_token_in_the_body
-      transport = FakeTransport.new do
+      transport = FakeTransport.new do |req|
+        next FakeTransport.ok unless req.path.include?('login')
+
         CurlTransport::Response.new(
           status:  200,
           headers: ['HTTP/1.1 200 OK', 'Set-Cookie: TOKEN=abc; Path=/'],
@@ -443,13 +465,19 @@ module UiManage
       assert_equal 'ap', client.gateway_device['name']
     end
 
+    # A transport serving +device+ from /stat/device, as the re-read before a
+    # port override write sees it.
+    def device_transport(device) = stub_transport('stat/device' => [device])
+
+    def sent_overrides(transport) = writes(transport.requests).last.json_body['port_overrides']
+
     def test_setting_poe_preserves_other_port_overrides
-      transport = FakeTransport.new { FakeTransport.ok }
       device    = { '_id' => 'dev1',
                     'port_overrides' => [{ 'port_idx' => 1, 'poe_mode' => 'auto' },
                                          { 'port_idx' => 2, 'name' => 'uplink' }] }
+      transport = device_transport(device)
       build_client(transport).set_port_poe(device: device, port_idx: 2, enabled: false)
-      overrides = transport.requests.first.json_body['port_overrides']
+      overrides = sent_overrides(transport)
 
       assert_equal 'auto', overrides.find { |o| o['port_idx'] == 1 }['poe_mode']
       assert_equal 'off',  overrides.find { |o| o['port_idx'] == 2 }['poe_mode']
@@ -457,20 +485,142 @@ module UiManage
     end
 
     def test_setting_poe_on_an_unlisted_port_adds_an_override
-      transport = FakeTransport.new { FakeTransport.ok }
-      device    = { '_id' => 'dev1', 'port_overrides' => [] }
-      build_client(transport).set_port_poe(device: device, port_idx: 5, enabled: true)
+      [[], nil].each do |none|
+        device    = { '_id' => 'dev1', 'port_overrides' => none }
+        transport = device_transport(device)
+        build_client(transport).set_port_poe(device: device, port_idx: 5, enabled: true)
 
-      assert_equal [{ 'port_idx' => 5, 'poe_mode' => 'auto' }],
-                   transport.requests.first.json_body['port_overrides']
+        assert_equal [{ 'port_idx' => 5, 'poe_mode' => 'auto' }], sent_overrides(transport)
+      end
     end
 
     def test_setting_poe_does_not_mutate_the_caller_s_device
-      transport = FakeTransport.new { FakeTransport.ok }
-      device    = { '_id' => 'dev1', 'port_overrides' => [{ 'port_idx' => 1, 'poe_mode' => 'auto' }] }
-      build_client(transport).set_port_poe(device: device, port_idx: 1, enabled: false)
+      device = { '_id' => 'dev1', 'port_overrides' => [{ 'port_idx' => 1, 'poe_mode' => 'auto' }] }
+      build_client(device_transport(device)).set_port_poe(device: device, port_idx: 1, enabled: false)
 
       assert_equal 'auto', device['port_overrides'].first['poe_mode']
+    end
+
+    # port_overrides is written whole, so a write built on a stale copy would
+    # undo whatever changed since it was read.
+    def test_a_port_override_write_starts_from_a_fresh_read_of_the_device
+      reads     = 0
+      transport = stub_transport('stat/device' => lambda { |_|
+        reads += 1
+        [{ '_id' => 'dev1', 'port_overrides' => reads == 1 ? [] : [{ 'port_idx' => 9, 'name' => 'new' }] }]
+      })
+      client = build_client(transport)
+      client.set_port_poe(device: client.devices.first, port_idx: 1, enabled: true)
+
+      assert_equal [{ 'port_idx' => 9, 'name' => 'new' }, { 'port_idx' => 1, 'poe_mode' => 'auto' }],
+                   sent_overrides(transport)
+    end
+
+    def test_a_port_override_write_stops_when_the_device_has_gone
+      transport = stub_transport
+      error = assert_raises(Client::ApiError) do
+        build_client(transport).set_port_poe(device: { '_id' => 'dev1' }, port_idx: 1, enabled: true)
+      end
+
+      assert_includes error.message, 'no longer'
+      assert_empty writes(transport.requests)
+    end
+
+    def test_clearing_a_port_removes_its_entry_and_keeps_the_rest_whole
+      kept      = { 'port_idx' => 1, 'stp_port_mode' => false, 'dot1x_ctrl' => 'auto',
+                    'stormctrl_bcast_rate' => 100, 'x' => { 'nested' => [1, nil] } }
+      gone      = { 'port_idx' => 2, 'name' => 'Cam' }
+      transport = device_transport('_id' => 'dev1', 'port_overrides' => [kept, gone])
+
+      assert_equal gone, build_client(transport).clear_port_override(device: { '_id' => 'dev1' }, port_idx: 2)
+      assert_equal JSON.generate([kept]), JSON.generate(sent_overrides(transport))
+    end
+
+    def test_clearing_a_port_with_no_entry_writes_nothing
+      transport = device_transport('_id' => 'dev1', 'port_overrides' => nil)
+
+      assert_nil build_client(transport).clear_port_override(device: { '_id' => 'dev1' }, port_idx: 2)
+      assert_empty writes(transport.requests)
+    end
+
+    # --- v2 (zones and policies) ------------------------------------------------
+
+    V2 = '/proxy/network/v2/api/site/default'.freeze
+
+    def test_v2_writes_use_the_v2_path_and_return_a_bare_object
+      transport = FakeTransport.new { |req| FakeTransport.bare({ '_id' => 'new' }.merge(req.json_body)) }
+      client    = build_client(transport)
+
+      assert_equal 'new', client.create_firewall_zone('name' => 'Cams', 'network_ids' => [])['_id']
+      assert_equal 'P',   client.create_firewall_policy('name' => 'P')['name']
+      assert_equal [[:post, "#{V2}/firewall/zone"], [:post, "#{V2}/firewall-policies"]],
+                   transport.requests.map { |r| [r.method, r.path] }
+      assert_equal({ 'name' => 'Cams', 'network_ids' => [] }, transport.requests.first.json_body)
+    end
+
+    def test_a_v2_delete_with_an_empty_body_succeeds_and_drops_the_cache
+      transport = FakeTransport.new do |req|
+        req.method == :delete ? FakeTransport.status(204) : FakeTransport.bare([])
+      end
+      client = build_client(transport)
+      client.firewall_zones
+      assert_nil client.delete_firewall_zone('z1')
+      client.firewall_zones
+      client.delete_firewall_policy('p1')
+
+      assert_equal [[:get, "#{V2}/firewall/zone"], [:delete, "#{V2}/firewall/zone/z1"],
+                    [:get, "#{V2}/firewall/zone"], [:delete, "#{V2}/firewall-policies/p1"]],
+                   transport.requests.map { |r| [r.method, r.path] }
+    end
+
+    # The networks sent are the ones in the zone now, not when it was first
+    # read, and no field goes with them that the controller would refuse.
+    def test_a_zone_update_rereads_the_record_and_sends_the_fields_it_takes
+      reads     = 0
+      transport = stub_transport('firewall/zone' => lambda { |req|
+        next req.json_body if req.method == :put
+
+        reads += 1
+        [{ '_id' => 'z1', 'name' => 'Cams', 'network_ids' => reads == 1 ? [] : ['n1'], 'extra' => 1 }]
+      })
+      client = build_client(transport)
+      client.firewall_zones
+      client.update_firewall_zone('z1') { |zone| zone.merge('name' => 'Eyes') }
+
+      put = writes(transport.requests).first
+      assert_equal [:put, "#{V2}/firewall/zone/z1"], [put.method, put.path]
+      assert_equal({ '_id' => 'z1', 'name' => 'Eyes', 'network_ids' => ['n1'] }, put.json_body)
+    end
+
+    def test_a_v2_update_stops_when_the_record_has_gone
+      transport = stub_transport('firewall-policies' => [])
+      assert_raises(Client::ApiError) { build_client(transport).update_firewall_policy('p1') { |p| p } }
+      assert_empty writes(transport.requests)
+    end
+
+    # A list endpoint answering with something else has not been read.
+    def test_a_v2_list_that_is_not_a_list_is_unavailable_rather_than_empty
+      client = build_client(FakeTransport.new { FakeTransport.bare({ 'odd' => 1 }) })
+
+      assert_nil client.optional(:firewall_policies)
+      assert_includes client.degradations[:firewall_policies], '/firewall-policies'
+    end
+
+    def test_an_empty_reply_to_a_read_is_still_an_error
+      client = build_client(FakeTransport.new { FakeTransport.status(200, '') })
+
+      assert_raises(Client::ApiError) { client.devices }
+    end
+
+    # "This controller has no such endpoint" and "you may not read it" lead to
+    # different conclusions about what the controller holds.
+    def test_a_missing_endpoint_is_told_apart_from_a_refused_one
+      { 404 => true, 403 => false }.each do |status, missing|
+        client = build_client(FakeTransport.new { FakeTransport.status(status) })
+        client.optional(:firewall_policies)
+
+        assert_equal missing, client.not_provided?(:firewall_policies)
+      end
     end
 
 # --- writes ---------------------------------------------------------------

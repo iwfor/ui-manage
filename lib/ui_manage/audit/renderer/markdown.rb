@@ -35,7 +35,7 @@ module UiManage
         end
 
         def finding_block(finding)
-          lines = ["- **#{scrub(finding.message)}**"]
+          lines = ["- **#{message_of(finding)}**"]
           lines << "  - Check: `#{finding.check_id}`"
           lines << "  - Subject: `#{subject_of(finding)}`" unless finding.subject.nil?
           lines << "  - Fix: #{finding.remediation}" if remediate? && finding.remediation
@@ -47,8 +47,8 @@ module UiManage
         def not_checked_section
           lines = ['## Not checked', '',
                    'These checks could not run. They are not passes.', '']
-          lines += report.skipped.map { |r| "- `#{r.check.id}` — #{r.reason}" }
-          lines += report.errored.map { |r| "- `#{r.check.id}` — **errored**: #{r.reason}" }
+          lines += report.skipped.map { |r| "- `#{r.check.id}` — #{reason_of(r)}" }
+          lines += report.errored.map { |r| "- `#{r.check.id}` — **errored**: #{reason_of(r)}" }
           lines.join("\n")
         end
 

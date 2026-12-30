@@ -31,6 +31,10 @@ module UiManage
     # this endpoint" rather than "the request was wrong".
     UNAVAILABLE_STATUSES = [401, 403, 404, 405, 501].freeze
 
+    # The ones among them that mean the controller has no such endpoint, as
+    # opposed to refusing this credential.
+    NOT_PROVIDED_STATUSES = [404, 405, 501].freeze
+
     # Controller-level error codes carrying the same meaning.
     UNAVAILABLE_ERRORS = %w[api.err.NoPermission api.err.NoSiteContext api.err.InvalidObject].freeze
 
@@ -70,12 +74,18 @@ module UiManage
                         dhcp_leases devices sysinfo clients].freeze
 
     # Network application v2 endpoints, site-scoped under V2_PREFIX. These
-    # answer with a bare list rather than the {meta, data} envelope, and none
-    # of them exists before Network 9, so all are optional.
+    # answer with a bare list (or, to a write, a bare object) rather than the
+    # {meta, data} envelope, and none of them exists before Network 9, so all
+    # are optional.
     V2_ENDPOINTS = {
       # Zone-based firewall zones. Which zone a network sits in is what
       # decides whether its clients can reach the other networks.
-      firewall_zones: '/firewall/zone'
+      firewall_zones: '/firewall/zone',
+
+      # Zone-based firewall policies, UniFi's own (predefined) ones included.
+      # On a controller that has them the legacy rule list is empty, whatever
+      # the firewall really does.
+      firewall_policies: '/firewall-policies'
     }.freeze
 
     # UniFi OS console endpoints. These sit outside the Network application
@@ -108,6 +118,8 @@ module UiManage
       @csrf_token   = nil
       @cache        = {}
       @degradations = {}
+      @unreadable   = {}
+      @not_provided = {}
       @transport    = transport ||
                       CurlTransport.new(verify_ssl: verify_ssl, verbose: verbose,
                                         timeout: timeout || CurlTransport::DEFAULT_TIMEOUT)
@@ -170,7 +182,9 @@ module UiManage
 
     # UniFi OS console users, from the OS's own user service.
     def os_users
-      os_get('/proxy/users/api/v2/users').fetch('data', [])
+      path  = '/proxy/users/api/v2/users'
+      reply = os_get(path)
+      list!(reply.is_a?(Hash) ? reply['data'] : reply, path)
     end
 
     # Daily rollups for the site, used to compare current readings against a
@@ -205,8 +219,25 @@ module UiManage
       public_send(name, **args)
     rescue EndpointUnavailable => e
       @degradations[name] = e.message
+      @not_provided[name] = NOT_PROVIDED_STATUSES.include?(e.status)
       nil
     end
+
+    # Like #optional, for a view or an audit: nil for any failure, so that one
+    # broken endpoint does not end a whole report. Commands that write use
+    # #optional, and stop at such an answer. Kept apart from #degradations for
+    # the same reason: #optional must still raise.
+    def readable(name)
+      return nil if @unreadable.key?(name)
+
+      optional(name)
+    rescue ApiError => e
+      @unreadable[name] = e.message
+      nil
+    end
+
+    # Why #readable returned nil.
+    def unread_reason(name) = @degradations[name] || @unreadable[name]
 
     # Endpoint name => reason, for every optional endpoint this client tried
     # and could not reach.
@@ -214,19 +245,100 @@ module UiManage
 
     def degraded?(name) = @degradations.key?(name)
 
+    # Whether an optional endpoint tried earlier does not exist on this
+    # controller, rather than being refused to this credential. The first
+    # means there is nothing to read; the second, that there may be.
+    def not_provided?(name) = !!@not_provided[name]
+
+    # Whether this controller has no zone-based firewall at all, so that the
+    # legacy rules are its whole firewall and an empty list of them means
+    # there are none. Not so when either v2 list was refused, or when there
+    # are zones but no policies to read.
+    def legacy_firewall?
+      readable(:firewall_policies).nil? && not_provided?(:firewall_policies) && without_zones?
+    end
+
+    # Why the zone policies in force here are not known, or nil when they were
+    # read or there are none. A firewall with zones always has policies, so
+    # an empty list is a gap too — unless there are older rules and no zone
+    # somebody made, which means the controller has not moved to zones yet.
+    def policies_unread
+      policies = readable(:firewall_policies)
+      return if policies&.any? || legacy_firewall?
+      return unread_reason(:firewall_policies) if policies.nil?
+      return if without_zones?
+
+      zones = readable(:firewall_zones)
+      return "the controller returned no policies, and its zones could not be read (#{unread_reason(:firewall_zones)})" if zones.nil?
+      return if older_rules? && zones.none? { |z| FirewallZone.custom?(z) }
+
+      'the controller returned no policies, though a firewall with zones always has some'
+    end
+
+    # --- Switch ports ----------------------------------------------------------
+
     # Turns PoE on ('auto') or off for a single port on the given device,
     # preserving any other ports' existing overrides.
     def set_port_poe(device:, port_idx:, enabled:)
-      overrides = (device['port_overrides'] || []).map(&:dup)
-      mode      = enabled ? 'auto' : 'off'
+      update_port_override(device: device, port_idx: port_idx) { { 'poe_mode' => enabled ? 'auto' : 'off' } }
+    end
 
-      if (entry = overrides.find { |o| o['port_idx'] == port_idx })
-        entry['poe_mode'] = mode
-      else
-        overrides << { 'port_idx' => port_idx, 'poe_mode' => mode }
+    # Changes one port's own settings. The block gets the port's entry in
+    # `port_overrides` ({} when it has none) and its `port_table` row, both
+    # freshly read, and returns the settings to merge into the entry — or nil
+    # to leave the port alone. Returns the entry sent, or nil.
+    def update_port_override(device:, port_idx:)
+      merged = nil
+      write_port_overrides(device) do |overrides, fresh|
+        attrs = yield(PortConfig.entry(overrides, port_idx) || {}, PortConfig.row(fresh, port_idx) || {})
+        next if attrs.nil?
+
+        changed = PortConfig.merge(overrides, port_idx, attrs)
+        merged  = PortConfig.entry(changed, port_idx)
+        changed
       end
+      merged
+    end
 
-      network_put("/rest/device/#{device['_id']}", body: { 'port_overrides' => overrides })
+    # Removes one port's own settings altogether and returns the entry that
+    # was removed, or nil when it had none.
+    def clear_port_override(device:, port_idx:)
+      removed = nil
+      write_port_overrides(device) do |overrides, _|
+        removed = PortConfig.entry(overrides, port_idx)
+        removed && PortConfig.remove(overrides, port_idx)
+      end
+      removed
+    end
+
+    # --- Firewall zones and policies -------------------------------------------
+
+    # Both are written through the v2 API. A PUT there is taken to replace the
+    # whole object, so an update yields a freshly read record and sends what
+    # the block returns: all of a policy, but only ZONE_FIELDS of a zone. A
+    # block returning nil sends nothing.
+    { zone: :firewall_zones, policy: :firewall_policies }.each do |kind, endpoint|
+      define_method(:"create_firewall_#{kind}") { |attrs| v2_write(:post, V2_ENDPOINTS[endpoint], body: attrs) }
+
+      define_method(:"delete_firewall_#{kind}") { |id| v2_write(:delete, "#{V2_ENDPOINTS[endpoint]}/#{id}") }
+    end
+
+    def update_firewall_policy(id, &change) = v2_update(:firewall_policies, id, &change)
+
+    # The fields a zone is sent back with. The controller refuses the record
+    # as read: it does not know `attr_no_edit` there.
+    ZONE_FIELDS = %w[_id name network_ids].freeze
+
+    # Stops when the zone read has no list of networks: a zone sent without
+    # one could lose those in it.
+    def update_firewall_zone(id)
+      v2_update(:firewall_zones, id) do |fresh|
+        unless fresh['network_ids'].is_a?(Array)
+          raise ApiError, "the controller did not say which networks are in the zone (no network_ids), so it was not changed"
+        end
+
+        yield(fresh)&.slice(*ZONE_FIELDS)
+      end
     end
 
     # --- Networks (VLANs) ------------------------------------------------------
@@ -294,15 +406,25 @@ module UiManage
     # Responses are memoized for the life of the client: an audit reads the
     # same endpoints from many independent checks, and the controller should
     # see one request per endpoint rather than one per check.
+    #
+    # Every site-scoped read is of a list.
     def network_get(path, **params)
       cached(:network, path, params) do
-        send_api(:get, network_path(path), params: params, endpoint: path)
+        list!(send_api(:get, network_path(path), params: params, endpoint: path), path)
       end
+    end
+
+    # Anything but a list counts as unavailable: reading it as empty would
+    # report "none" about something that was never read.
+    def list!(reply, path)
+      return reply if reply.is_a?(Array)
+
+      raise EndpointUnavailable.new("#{path} unavailable (the reply was not a list)", endpoint: path)
     end
 
     def network_post(path, body:)
       cached(:network_post, path, body) do
-        send_api(:post, network_path(path), body: body, endpoint: path)
+        list!(send_api(:post, network_path(path), body: body, endpoint: path), path)
       end
     end
 
@@ -313,15 +435,13 @@ module UiManage
     end
 
     def v2_get(path)
-      cached(:v2, path, {}) do
-        send_api(:get, "#{V2_PREFIX}/#{@site}#{path}", endpoint: path)
-      end
+      cached(:v2, path, {}) { list!(send_api(:get, v2_path(path), endpoint: path), path) }
     end
 
     # A Network application endpoint that is not site-scoped.
     def controller_get(path)
       cached(:controller, path, {}) do
-        send_api(:get, "/proxy/network/api#{path}", endpoint: path)
+        list!(send_api(:get, "/proxy/network/api#{path}", endpoint: path), path)
       end
     end
 
@@ -340,7 +460,7 @@ module UiManage
         body[:severities] = severities if severities
 
         begin
-          send_api(:post, "#{V2_PREFIX}/#{@site}/system-log/all", body: body, endpoint: '/system-log/all')
+          list!(send_api(:post, v2_path('/system-log/all'), body: body, endpoint: '/system-log/all'), '/system-log/all')
         rescue EndpointUnavailable => v2_error
           begin
             yield
@@ -359,10 +479,35 @@ module UiManage
     def network_create(path, body:) = network_write(:post, path, body: body)
     def network_delete(path)        = network_write(:delete, path)
 
-    def network_write(method, path, body: nil)
-      result = send_api(method, network_path(path), body: body, endpoint: path)
+    def network_write(method, path, body: nil) = write_api(method, network_path(path), body: body, endpoint: path)
+    def v2_write(method, path, body: nil)      = write_api(method, v2_path(path), body: body, endpoint: path)
+
+    def write_api(method, path, endpoint:, body: nil)
+      result = send_api(method, path, body: body, endpoint: endpoint, allow_empty: true)
       clear_cache!
       result
+    end
+
+    def v2_update(endpoint, id)
+      record = yield(fresh_record(endpoint, id))
+      record && v2_write(:put, "#{V2_ENDPOINTS[endpoint]}/#{id}", body: record)
+    end
+
+    # `port_overrides` is one list for the whole device and is written whole,
+    # so every change to it goes through here: read the device again, let the
+    # block work on that copy, send the result. A block returning nil sends
+    # nothing.
+    def write_port_overrides(device)
+      fresh     = fresh_record(:devices, device['_id'])
+      overrides = yield(fresh['port_overrides'] || [], fresh)
+      overrides && network_put("/rest/device/#{device['_id']}", body: { 'port_overrides' => overrides })
+    end
+
+    # A record as the controller has it now, not as it was memoized.
+    def fresh_record(endpoint, id)
+      clear_cache!
+      public_send(endpoint).find { |r| r['_id'] == id } or
+        raise ApiError, "the record to change (#{id}) is no longer on the controller"
     end
 
     def cached(scope, path, params)
@@ -372,10 +517,24 @@ module UiManage
       @cache[key] = yield
     end
 
+    def without_zones?
+      zones = readable(:firewall_zones)
+      zones ? zones.empty? : not_provided?(:firewall_zones)
+    end
+
+    def older_rules?
+      firewall_rules.any?
+    rescue ApiError
+      false
+    end
+
     def network_path(path) = "#{NETWORK_PREFIX}/#{@site}#{path}"
+    def v2_path(path)      = "#{V2_PREFIX}/#{@site}#{path}"
 
     # Issues the request, refreshing an expired session once before giving up.
-    def send_api(method, path, endpoint:, params: {}, body: nil, envelope: true)
+    # +allow_empty+ is for writes: a DELETE may answer with no body at all,
+    # while a read that does has gone wrong.
+    def send_api(method, path, endpoint:, params: {}, body: nil, envelope: true, allow_empty: false)
       ensure_authenticated
       response = request(method, path, params: params, body: body)
 
@@ -385,7 +544,7 @@ module UiManage
         response = request(method, path, params: params, body: body)
       end
 
-      parse_response(response, endpoint: endpoint, envelope: envelope)
+      parse_response(response, endpoint: endpoint, envelope: envelope, allow_empty: allow_empty)
     end
 
     def ensure_authenticated
@@ -424,7 +583,7 @@ module UiManage
       url.to_s
     end
 
-    def parse_response(response, endpoint:, envelope: true)
+    def parse_response(response, endpoint:, envelope: true, allow_empty: false)
       if UNAVAILABLE_STATUSES.include?(response.status)
         raise EndpointUnavailable.new(
           "#{endpoint} unavailable (HTTP #{response.status}#{unavailable_hint(response.status)})",
@@ -436,11 +595,15 @@ module UiManage
         raise ApiError, "API error (HTTP #{response.status}): #{error_message(response.body)}"
       end
 
+      return nil if allow_empty && response.body.to_s.strip.empty?
+
       data = JSON.parse(response.body)
       return data unless envelope
       # v2 endpoints answer with a bare list, or {data, page_number, ...}
       # without a meta block; the legacy ones wrap everything in {meta, data}.
-      return data if data.is_a?(Array)
+      # A bare object is the answer to a write. Reads go through #list!, which
+      # refuses one.
+      return data unless data.is_a?(Hash) && (data.key?('meta') || data.key?('data'))
 
       if data.dig('meta', 'rc') == 'error'
         msg = data.dig('meta', 'msg').to_s

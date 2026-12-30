@@ -61,7 +61,8 @@ module UiManage
     # One flag, spelled one way, on every command that prints information.
     # The exempt ones change state or print a script, where JSON means nothing.
     def test_every_information_command_takes_the_same_json_flag
-      exempt = %w[help login use_device remove_device completions vlan_create vlan_set vlan_delete pin unpin client_set reserve unreserve wlan_set]
+      exempt = %w[help login use_device remove_device completions vlan_create vlan_set vlan_delete pin unpin client_set reserve unreserve wlan_set
+                  zone_create zone_set zone_delete policy_create policy_set policy_delete port_set port_clear]
 
       CLI.commands.each do |name, command|
         next if exempt.include?(name)
@@ -71,6 +72,34 @@ module UiManage
         assert_equal ['-j'],   json.aliases, "#{name} spells the --json alias differently"
         assert_equal :boolean, json.type,    "#{name}'s --json is not a switch"
       end
+    end
+
+    # --- help and completions ---------------------------------------------------
+
+    NEW_COMMANDS = %w[zones zone-create zone-set zone-delete policy-create policy-set policy-delete
+                      port-set port-clear].freeze
+
+    def test_help_lists_the_network_commands_alphabetically_after_the_tiers
+      list = (%w[login audit report ports policy] + NEW_COMMANDS).map { |name| ["ui-manage #{name} X", ''] }
+      CLI.sort_commands!(list)
+      names = list.map { |item| item[0].split[1] }
+
+      assert_equal ['login', nil, 'audit', 'report', nil], names.first(5)
+      assert_equal names.drop(5).sort, names.drop(5)
+      assert_empty NEW_COMMANDS - names.drop(5)
+    end
+
+    def test_completions_cover_the_new_commands_and_their_values
+      out, = capture_io { cli.completions('bash') }
+
+      NEW_COMMANDS.each { |name| assert_match(/^ +#{name}\) opts=/, out) }
+      assert_match(/--action\)\n.*allow block/, out)
+      assert_match(/--protocol\)\n.*icmpv6/, out)
+      assert_match(/--tagged\)\n.*all none/, out)
+    end
+
+    def test_clients_help_says_the_list_can_lag_behind_a_move
+      assert_match(/some minutes/, CLI.commands['clients'].long_description)
     end
 
     def test_devices_json_lists_devices_without_their_credentials

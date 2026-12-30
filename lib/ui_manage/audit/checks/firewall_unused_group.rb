@@ -5,7 +5,12 @@ module UiManage
       # make the ruleset harder to read, and a group that looks like it is
       # restricting something when nothing references it is worse than
       # harmless.
+      #
+      # Not judged on a zone-based controller: how a policy refers to a group
+      # has not been seen, so "unused" would be a guess.
       class FirewallUnusedGroup < Check
+        include ZonePolicies
+
         id          :firewall_unused_group
         title       'Firewall group not referenced by any rule'
         category    :security
@@ -15,6 +20,10 @@ module UiManage
                     'or reference it from the rule it was meant for.'
 
         def run
+          return if data(:firewall_groups).empty?
+
+          skip!('this controller uses zone policies, and which groups they use cannot be told yet') if custom_zone_policies
+
           referenced = data(:firewall_rules).flat_map do |rule|
             Array(rule['src_firewallgroup_ids']) + Array(rule['dst_firewallgroup_ids'])
           end.uniq

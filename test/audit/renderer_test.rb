@@ -145,6 +145,19 @@ module UiManage
         end
       end
 
+      def test_anonymising_covers_why_a_check_did_not_run
+        reason  = 'curl failed (exit 7): curl: (7) Failed to connect to unifi.lan port 443'
+        check   = Registry.find(:wlan_open) || Registry.find(:wlan_encryption)
+        unready = Report.new(results: [Result.skip(check, reason), Result.error(check, reason)], suppressed: 0)
+
+        Renderer::FORMATS.each do |format|
+          output = Renderer.render(unready, format: format, anon: Anonymizer.new(true))
+          refute_includes output, 'unifi.lan', format
+          assert_includes output, 'exit 7'
+          assert_includes Renderer.render(unready, format: format), 'unifi.lan'
+        end
+      end
+
       # --- html --------------------------------------------------------------
 
       def test_the_html_page_is_self_contained

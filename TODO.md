@@ -386,7 +386,7 @@ Decisions taken along the way:
   and never matches a WAN network; values are validated in `NetworkConfig` /
   `WlanConfig` first; a VLAN tag or name already in use is refused; and
   `vlan-delete` refuses while a WLAN or pinned client still references the
-  network. The tests assert that each refusal made no non-GET request.
+  network (since Phase 11 also a switch port or a custom zone policy). The tests assert that each refusal made no non-GET request.
 - Updates send only the fields given. The controller merges a partial PUT,
   and resending the whole record would write stale values back over anything
   changed elsewhere in the meantime.
@@ -417,9 +417,9 @@ family and were not separately exercised — the first real `wlan-set` and
 Deferred:
 - [ ] `wlan-create` / `wlan-delete`. A new WLAN needs `ap_group_ids` (from
       `/v2/api/site/{site}/apgroups`) and `usergroup_id`, neither read yet.
-- [ ] Switch-port VLAN assignment (`port_overrides[].portconf_id` from
-      `/rest/portconf`) — the other half of pinning a wired device, and the
-      untrusted-port check deferred in Phase 4 would read the same data.
+- [x] Switch-port VLAN assignment — done in Phase 11 as `port-set`, through
+      `native_networkconf_id` rather than a port profile. The untrusted-port
+      check deferred in Phase 4 could now read the same data.
 - [ ] Whether `is_guest` on a WLAN does anything beyond the hotspot portal
       on a zone-based controller; the README describes it as the
       controller's guest policy, which is what it is documented as.
@@ -489,6 +489,125 @@ message covers.
 The mark goes on the address, not the client: a client sitting away from
 its reservation is left unmarked, because ` *` claims that *this address*
 is fixed.
+
+---
+
+## Phase 11 — Firewall zones, policies, and switch ports  ✅ code done, partly run live (2026-12-30)
+
+- [x] `Client` v2 writes: bare objects and empty bodies are read correctly,
+      the cache is dropped, and an update re-reads the record and sends all of
+      a policy, or the three fields a zone update takes
+- [x] One helper for `port_overrides`: re-read the device, change one entry,
+      send the list. `power --on/--off` now uses it too
+- [x] `FirewallPolicy` and `PortConfig` — the rules, as pure functions
+- [x] `zones`, `zone-create`, `zone-set`, `zone-delete`
+- [x] `firewall` shows zone policies; `policy-create`, `policy-set`,
+      `policy-delete`
+- [x] `ports` gained a Network column; `port-set`, `port-clear`
+- [x] `firewall_permissive_rule` and `firewall_rule_logging` judge zone
+      policies; `firewall_unused_group` skips on a zone controller. All three
+      used to pass there, having read only the empty legacy list
+- [x] `pin` points wired clients to `port-set`
+- [x] Tests; README: "Switch ports" and "Firewall zones and policies"
+
+Decisions taken along the way:
+- An empty legacy rule list never reads as "no rules" when the policies could
+  not be read. A controller is taken as zone-based when it returns at least
+  one policy, since UniFi always adds its own. Where neither the policy nor
+  the zone endpoint exists, the legacy rules are the whole firewall and are
+  shown and audited as before.
+- A block covers NEW and INVALID only. Custom policies (index 10000 and up)
+  come before the predefined return-traffic ones (30000), so a block on every
+  state would drop replies to allowed connections.
+- The warning about an earlier policy compares only what it can be sure of. It
+  does not compare a client with an address, or a network with either.
+- A new action in `policy-set` resets the states and return traffic to that
+  action's defaults. Repeating the action a policy already has does not.
+- IPv6 addresses and START-STOP address ranges are refused: no stored policy
+  with either has been seen, so their form would be a guess.
+- Names shared by two records are refused everywhere (networks, WLANs,
+  devices, zones, policies, clients). Before, the first one was taken. The
+  refusal lists the ids, and an id is accepted in place of a name; for
+  clients it lists MAC addresses. A name typed in the exact letter case wins
+  over one that differs in case.
+- `port-set` and `port-clear` refuse a port that is turned off
+  (`forward: disabled`), because both would turn it on.
+- On a gateway, `port-set` and `port-clear` refuse every port whose
+  `network_name` is not "lan". A missing one is unknown, so it is refused too.
+- Names are read before a write, so a failed read afterwards cannot make a
+  command that worked look like one that failed. After a change of zones the
+  policy's index is read again; when it cannot be, the order is called
+  uncertain.
+- Zones with neither policies nor older rules count as "policies not read":
+  a zone-based firewall always has some of its own. So do zones with only
+  older rules once one of the zones is custom.
+- Any error from the policy list means "not read" to the views and the audit,
+  which say so and go on. A command that writes stops at it.
+- A list endpoint that answers with anything but a list is unavailable, never
+  empty. `zone-delete` and `vlan-delete` refuse when what could use the zone
+  or network was not read. For `vlan-delete` the policies and port profiles
+  are the exception: it says so and goes on.
+- `firewall_permissive_rule` also counts an end that covers everything in
+  other words: `0.0.0.0/0`, two halves of it, ports 1-65535, or "everything
+  except".
+
+Read from the UDM Pro (Network 10.6), 2026-12-30: the fields that say what a
+port leads to, `uplink` and `last_uplink` (`uplink_mac`,
+`uplink_remote_port`, `port_idx`) and `lldp_table` (`chassis_id`,
+`local_port_idx`; confirmed as the raw key). A gateway's own `uplink` has a
+`port_idx` and no `uplink_mac`, and its `last_uplink` is null. The
+`port_table` rows of a gateway carry `network_name`: "wan" or "wan2" on
+an internet port, "lan" on a LAN port. A standby internet port has `is_uplink`
+false, so `network_name` is all that tells.
+
+**Verified live** on the same controller, 2026-12-30, with throwaway objects:
+- [x] `POST` and `DELETE` on `/firewall/zone`. A new custom zone brings
+      predefined policies of its own, which go away with it
+- [x] `PUT /firewall/zone/{id}` accepts `_id`, `name`, and `network_ids`,
+      and replies with the full bare record. The full record as
+      read gets HTTP 400 (`Unrecognized field "attr_no_edit"`); without `_id`
+      it is HTTP 500
+- [x] `PUT /firewall-policies/{id}` with the full record as read, `hits` and
+      `last_hit` included, and also without the server-side keys
+- [x] `DELETE /firewall-policies/{id}`
+- [x] `POST /firewall-policies` without an `index`: the first policy of a zone
+      pair gets 10000
+
+**Not verified live:**
+- [ ] `port-set` and `port-clear`
+- [ ] `zone-set` on a zone that has networks: that they stay in it
+- [ ] That a policy `PUT` replaces the whole object
+- [ ] That a second new policy goes last among the custom ones for its zones
+- [ ] What happens to the "(Return)" policy when its allow is changed, turned
+      into a block, or deleted, and whether it is marked predefined
+- [ ] Policy fields read or cleared here that no stored policy has shown yet:
+      `matching_target` `NETWORK` with `network_ids`,
+      `match_opposite_networks`, `ip_group_id`, `port_group_id`; and a POST
+      body carrying `predefined: false`
+- [ ] Several addresses in `ips`, CIDR ranges, and port lists in `port`
+- [ ] That removing a port's entry returns every setting to its default, and
+      that `forward: disabled` is how a port is turned off
+- [ ] That a port profile (`portconf_id`) wins over the port's own network,
+      and that a profile names its networks with the same keys as a port
+- [ ] Whether a gateway LAN port still reports `network_name` "lan" after its
+      network is changed. If not, `port-set` and `port-clear` would then ask
+      for `--force`, and `ports` would show `-` for it
+- [ ] The `mode` values of a policy's `schedule` other than `ALWAYS`, and the
+      fields that hold its times, which are not shown
+- [ ] That `match_ip_sec: true` means "IPsec traffic only". Another field may
+      turn it into "all but IPsec"; none is read here
+- [ ] That `excluded_networkconf_ids` is the field in which a port lists the
+      VLANs it does not carry
+- [ ] Aggregated uplinks: the second port of a pair may not be seen as an
+      uplink, and then `port-set` and `port-clear` would not ask for `--force`
+
+Deferred:
+- [ ] Reordering policies
+- [ ] How a policy refers to a firewall group, which
+      `firewall_unused_group` needs before it can judge a zone controller
+- [ ] `traffic-flows`
+- [ ] Older audit checks, such as `dhcp_reservation`, and `dhcp --leases` show
+      names or addresses with `--anon`
 
 ---
 

@@ -23,6 +23,10 @@ module UiManage
         end
 
         zones   = c.optional(:firewall_zones)
+        if options[:guest] && zones.nil? && !c.not_provided?(:firewall_zones)
+          abort 'Cannot tell how to make a guest network here: the firewall zones could not be read ' \
+                "(#{c.degradations[:firewall_zones]})."
+        end
         zone    = choose_zone(zones, options[:zone], guest: options[:guest])
         purpose = options[:purpose] || (options[:guest] && zones.nil? ? 'guest' : 'corporate')
 
@@ -97,10 +101,8 @@ module UiManage
           abort "'#{net['name']}' is still in use — move these first:\n  #{in_use.join("\n  ")}"
         end
 
-        unless options[:yes]
-          abort "Refusing to delete '#{net['name']}' without --yes on a non-interactive terminal." unless $stdin.tty?
-          return say('Nothing deleted.') unless yes?("Delete network '#{net['name']}' (VLAN #{net['vlan'] || 'untagged'}, #{net['ip_subnet']})? [y/N]")
-        end
+        next unless confirmed?("delete '#{net['name']}'", "Delete network '#{net['name']}' " \
+                                                          "(VLAN #{net['vlan'] || 'untagged'}, #{net['ip_subnet']})?")
 
         c.delete_network(net['_id'])
         say "Deleted network '#{net['name']}'."
@@ -153,7 +155,10 @@ module UiManage
         say "Pinned #{label} to '#{net['name']}'#{net['vlan'] ? " (VLAN #{net['vlan']})" : ''}."
         say 'It takes effect the next time the client connects.'
         if user['is_wired']
-          say 'Note: a wired client only lands on the VLAN if its switch port carries that VLAN (a trunk or "all" port profile).'
+          say 'Note: this client is wired, and some switches may not move it. On a USW Flex 2.5G 8 PoE a pinned ' \
+              "camera became unreachable; setting the port's network fixed it. If this client does not come back, " \
+              "run `ui-manage unpin` and set its port instead: " \
+              "`ui-manage port-set \"DEVICE:PORT\" --network #{net['name'].inspect}`."
         end
       end
     end
@@ -270,7 +275,7 @@ module UiManage
         wlans = c.optional(:wlans)
         abort "WLANs: unavailable — #{c.degradations[:wlans]}" if wlans.nil?
 
-        wlan = find_wlan(wlans, ssid)
+        wlan = find_wlan(wlans, ssid, -> { c.networks })
         net  = options[:network] && find_network(c.networks, options[:network])
 
         attrs = WlanConfig.attributes(
@@ -302,6 +307,18 @@ module UiManage
 
     private
 
+    # Asks before something that cannot be undone. --yes skips the question,
+    # and is required when there is no terminal to ask on.
+    def confirmed?(action, question)
+      return true if options[:yes]
+
+      abort "Refusing to #{action} without --yes on a non-interactive terminal." unless $stdin.tty?
+      return true if yes?("#{question} [y/N]")
+
+      say 'Nothing changed.'
+      false
+    end
+
     # --- lookups --------------------------------------------------------------
 
     # A LAN network by its full name, or by a substring of it if exactly one
@@ -309,7 +326,8 @@ module UiManage
     # them by accident.
     def find_network(nets, pattern)
       candidates = nets.reject { |n| n['purpose'] == 'wan' }
-      unique_match(candidates, pattern, what: 'network') { |n| n['name'] }
+      detail     = ->(n) { [n['vlan'] ? "VLAN #{n['vlan']}" : 'untagged', n['ip_subnet']].compact.join(', ') }
+      unique_match(candidates, pattern, what: 'network', detail: detail) { |n| n['name'] }
     end
 
     def find_network_by_vlan(nets, vlan)
@@ -371,35 +389,87 @@ module UiManage
       nil
     end
 
-    def find_wlan(wlans, pattern)
-      unique_match(wlans, pattern, what: 'WLAN') { |w| w['name'] }
-    end
-
-    # A known client by name, hostname, MAC, or last IP. MAC and IP match
-    # exactly; names match in full or as a unique substring.
-    def find_known_client(known, pattern)
-      needle = pattern.to_s.downcase
-      exact  = known.find do |u|
-        [u['mac'], u['last_ip'], u['fixed_ip'], u['name'], u['hostname']].any? { |v| v.to_s.downcase == needle }
+    # +networks+ is a callable giving the networks, read only to tell two
+    # WLANs of one name apart.
+    def find_wlan(wlans, pattern, networks)
+      detail = lambda do |w|
+        [wlan_band_label(w), network_names_by_id(networks.call)[w['networkconf_id']]].compact.join(', ')
       end
-      return exact if exact
-
-      unique_match(known, pattern, what: 'client') { |u| [u['name'], u['hostname']].compact.join(' / ') }
+      unique_match(wlans, pattern, what: 'WLAN', detail: detail) { |w| w['name'] }
     end
 
-    def unique_match(items, pattern, what:)
-      needle = pattern.to_s.downcase
-      exact  = items.find { |i| yield(i).to_s.downcase == needle }
-      return exact if exact
+    # A known client by MAC, name, hostname, or IP. A MAC address settles it;
+    # anything else that names two clients in full is refused, since old
+    # records keep the names and addresses that newer clients now use. A
+    # part of a name does if it is unique.
+    def find_known_client(known, pattern)
+      needle = pattern.to_s.strip.downcase
+      # A record with no name would otherwise equal an empty pattern.
+      abort 'Give a client by name, hostname, MAC address, or IP address.' if needle.empty?
 
-      matches = items.select { |i| yield(i).to_s.downcase.include?(needle) }
+      by_mac = known.find { |u| u['mac'].to_s.downcase == needle }
+      return by_mac if by_mac
+
+      exact = known.select do |u|
+        # A released reservation leaves its address on the record.
+        reserved = u['fixed_ip'] if u['use_fixedip']
+        [u['last_ip'], reserved, u['name'], u['hostname']].any? { |v| v.to_s.downcase == needle }
+      end
+      return exact.first if exact.size == 1
+
+      if exact.any?
+        abort "#{exact.size} clients match #{pattern.inspect}. Give the MAC address of the one you mean:\n" \
+              "#{exact.map { |u| "  #{client_label(u)}" }.join("\n")}"
+      end
+
+      unique_match(known, pattern, what: 'client', detail: ->(u) { u['mac'] }) do |u|
+        [u['name'], u['hostname']].compact.join(' / ')
+      end
+    end
+
+    # The ways a typed name can fit a record, best first: the name as typed,
+    # the record's id, the name in other letter case, a part of the name.
+    def match_rules(typed)
+      name = ->(item) { yield(item).to_s }
+      [->(i) { name[i] == typed },
+       ->(i) { i['_id'] == typed },
+       ->(i) { name[i].casecmp?(typed) },
+       ->(i) { name[i].downcase.include?(typed.downcase) }]
+    end
+
+    # The one item that fits a typed name best. When two fit equally well
+    # neither is taken: the first is not the right one just because it is
+    # first. +detail+ says what tells one apart from its namesakes.
+    def unique_match(items, pattern, what:, detail: ->(_) {}, &name)
+      typed = pattern.to_s.strip
+      *full, partial = match_rules(typed, &name)
+      abort "No #{what} matches #{pattern.inspect}." if typed.empty?
+
+      many = what.end_with?('y') ? "#{what.chop}ies" : "#{what}s"
+      full.each do |rule|
+        found = items.select(&rule)
+        return found.first if found.size == 1
+
+        refuse_namesakes("#{found.size} #{many} are named #{pattern.inspect}", found, detail, &name) if found.any?
+      end
+
+      matches = items.select(&partial)
+      names   = matches.map(&name)
       case matches.size
       when 0 then abort "No #{what} matches #{pattern.inspect}."
       when 1 then matches.first
       else
-        names = matches.map { |i| yield(i) }.join(', ')
-        abort "#{pattern.inspect} matches multiple #{what}s (#{names}) — use a more specific name."
+        many = "#{pattern.inspect} matches multiple #{many}"
+        refuse_namesakes(many, matches, detail, &name) if names.uniq.size < names.size
+        abort "#{many} (#{names.join(', ')}) — use a more specific name."
       end
+    end
+
+    # The id is the way out when names are the same: some, such as one SSID
+    # on two bands, are meant to be.
+    def refuse_namesakes(problem, items, detail)
+      lines = items.map { |i| "  #{[i['_id'], yield(i), detail[i]].compact.join('  ')}" }
+      abort "#{problem}. Give the id of the one you mean instead of its name:\n#{lines.join("\n")}"
     end
 
     # The firewall zone a network should land in. --zone names one; --guest
@@ -412,11 +482,16 @@ module UiManage
         return nil
       end
 
-      key = wanted || (guest ? FirewallZone::GUEST_KEY : nil)
-      return nil if key.nil?
+      return nil if wanted.nil? && !guest
 
-      zone = FirewallZone.find(zones, key)
-      return zone if zone
+      key   = wanted || FirewallZone::GUEST_KEY
+      found = wanted ? FirewallZone.matching(zones, wanted) : zones.select { |z| FirewallZone.guest?(z) }
+      return found.first if found.size == 1
+
+      if found.any?
+        kind = ->(z) { FirewallZone.custom?(z) ? 'custom' : 'built-in' }
+        refuse_namesakes("#{found.size} zones are named #{key.inspect}", found, kind) { |z| z['name'] }
+      end
 
       abort "No firewall zone matches #{key.inspect}. Zones: #{zones.map { |z| z['name'] }.join(', ')}."
     end
@@ -428,7 +503,12 @@ module UiManage
     # Everything that would break if the network went away.
     def network_references(client, network_id)
       refs = []
-      Array(client.optional(:wlans)).each do |w|
+      wlans = client.optional(:wlans)
+      if wlans.nil?
+        abort "Cannot tell whether a WLAN uses this network: the WLANs could not be read (#{client.degradations[:wlans]})."
+      end
+
+      wlans.each do |w|
         refs << "WLAN '#{w['name']}' uses it" if w['networkconf_id'] == network_id
       end
       client.known_clients.each do |u|
@@ -436,7 +516,47 @@ module UiManage
 
         refs << "client #{client_label(u)} is pinned to it"
       end
-      refs
+      refs + port_references(client, network_id) + profile_references(client, network_id) + policy_references(client, network_id)
+    end
+
+    # The settings of a port that name a network it is on.
+    PORT_NETWORK_KEYS = %w[native_networkconf_id voice_networkconf_id].freeze
+
+    def port_references(client, network_id)
+      client.devices.flat_map do |dev|
+        Array(dev['port_overrides']).select { |o| o.values_at(*PORT_NETWORK_KEYS).include?(network_id) }
+                                    .map { |o| "#{device_label(dev)} port #{o['port_idx']} uses it" }
+      end
+    end
+
+    # Ports that get the network from a port profile. A port's own settings
+    # and the state the device reports can each name the profile.
+    def profile_references(client, network_id)
+      ports = client.devices.flat_map do |dev|
+        [*dev['port_overrides'], *dev['port_table']].reject { |p| p['portconf_id'].to_s.empty? }
+                                                    .map { |p| [dev, p['port_idx'], p['portconf_id']] }
+      end.uniq
+      return [] if ports.empty?
+
+      profiles = Array(client.readable(:port_profiles)).to_h { |p| [p['_id'], p] }
+      if ports.any? { |_, _, id| !profiles.key?(id) }
+        reason = client.unread_reason(:port_profiles) || 'the controller does not list one that is in use'
+        say "Note: port profiles could not be checked for this network: #{reason}"
+      end
+      ports.select { |_, _, id| profiles[id]&.values_at(*PORT_NETWORK_KEYS)&.include?(network_id) }.map do |dev, idx, id|
+        "#{device_label(dev)} port #{idx} uses it through the port profile '#{profiles[id]['name']}'"
+      end
+    end
+
+    # Policies that cannot be read do not stop the delete, which worked
+    # before there were any.
+    def policy_references(client, network_id)
+      unread = client.policies_unread
+      say "Note: firewall policies could not be checked for this network: #{unread}" if unread
+
+      Array(client.readable(:firewall_policies)).reject { |p| FirewallPolicy.predefined?(p) }.select do |policy|
+        FirewallPolicy.ends(policy).any? { |e| Array(e['network_ids']).include?(network_id) }
+      end.map { |policy| "policy '#{policy['name']}' names it" }
     end
 
     def network_names_by_id(nets)

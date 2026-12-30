@@ -75,8 +75,24 @@ module UiManage
       end
 
       # Findings carry free text and identifiers from the controller, so both
-      # go through the anonymizer when one is active.
-      def scrub(text) = anon.scrub(text.to_s)
+      # go through the anonymizer when one is active. The names a finding
+      # lists are learnt for its own message only.
+      def message_of(finding)
+        own = anon.section
+        finding.names.each { |name| own.label(name) }
+        own.scrub(finding.message.to_s)
+      end
+
+      def reason_of(result) = anon.reason(result.reason)
+
+      # The evidence with the finding's own names replaced.
+      def evidence_of(finding, value = finding.evidence)
+        case value
+        when Hash  then value.transform_values { |v| evidence_of(finding, v) }
+        when Array then value.map { |v| evidence_of(finding, v) }
+        else finding.names.include?(value) ? anon.section.label(value) : value
+        end
+      end
 
       def subject_of(finding) = finding.subject.nil? ? '' : anon.label(finding.subject).to_s
     end

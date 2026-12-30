@@ -335,6 +335,223 @@ end
         assert report.clean?
       end
 
+      # --- firewall, on a zone-based controller --------------------------------
+
+      ZONE_LIST = [{ '_id' => 'int', 'name' => 'Internal', 'zone_key' => 'internal', 'default_zone' => true },
+                   { '_id' => 'cam', 'name' => 'Cameras', 'zone_key' => nil, 'default_zone' => false },
+                   { '_id' => 'ext', 'name' => 'External', 'zone_key' => 'external', 'default_zone' => true }].freeze
+
+      def policy(from: 'cam', to: 'int', action: 'allow', predefined: false, **settings)
+        FirewallPolicy.build(name: 'Policy', action: action, from_zone: from, to_zone: to, **settings)
+                      .merge('_id' => 'p', 'index' => 10_000, 'predefined' => predefined)
+      end
+
+      def zone_report(id, policies, extra = {})
+        audit_report(id, { 'firewall-policies' => policies, 'firewall/zone' => ZONE_LIST }.merge(extra))
+      end
+
+      def test_an_any_any_allow_policy_is_reported
+        report = zone_report(:firewall_permissive_rule, [policy])
+        assert_equal :high, report.worst_severity
+        assert_includes report.findings.first.message, 'Cameras to Internal'
+
+        assert_equal :critical, zone_report(:firewall_permissive_rule, [policy(from: 'ext')]).worst_severity
+      end
+
+      def test_a_narrowed_disabled_predefined_or_reply_only_policy_is_not_permissive
+        replies = policy.merge('connection_state_type' => 'RESPOND_ONLY')
+        [policy(to_ip: '10.0.0.1'), policy(to_port: '443', protocol: 'tcp'), policy(enabled: false),
+         policy(from_client: 'aa:bb:cc:dd:ee:ff'), policy(predefined: true), policy(action: 'block'), replies].each do |p|
+          assert_equal 1, zone_report(:firewall_permissive_rule, [p]).passed.size
+        end
+      end
+
+      def test_an_unlogged_block_policy_is_reported_unless_it_is_unifi_s_own
+        report = zone_report(:firewall_rule_logging, [policy(action: 'block'), policy(action: 'block', predefined: true)])
+        assert_equal 1, report.findings.first.evidence['count']
+
+        assert_equal 1, zone_report(:firewall_rule_logging, [policy(action: 'block', log: true)]).passed.size
+        assert_equal 1, zone_report(:firewall_rule_logging, [policy(action: 'block', predefined: true)]).passed.size
+      end
+
+      # The legacy list is empty on a zone-based controller whatever its
+      # firewall does, so an empty one proves nothing by itself.
+      def test_firewall_checks_skip_when_policies_cannot_be_read
+        %i[firewall_permissive_rule firewall_rule_logging firewall_unused_group].each do |id|
+          [403, 404].each do |status|
+            report = zone_report(id, status, 'firewallgroup' => [{ '_id' => 'g1', 'name' => 'G' }])
+
+            assert_equal 1, report.skipped.size, "#{id} with HTTP #{status}"
+            assert_empty report.passed
+          end
+        end
+      end
+
+      # Refused is not the same as absent: rules left over from before the
+      # move to zones say nothing about the policies in force.
+      def test_leftover_legacy_rules_do_not_stand_in_for_refused_policies
+        report = zone_report(:firewall_rule_logging, 403, 'firewallrule' => [rule])
+
+        assert_equal 1, report.skipped.size
+        assert_includes report.skipped.first.reason, 'not permitted'
+      end
+
+      def test_an_older_controller_is_still_judged_by_its_legacy_rules
+        open_rule = rule('action' => 'accept', 'ruleset' => 'WAN_IN')
+        old       = { 'firewall-policies' => 404, 'firewall/zone' => 404 }
+
+        assert_equal :critical,
+                     audit_report(:firewall_permissive_rule, old.merge('firewallrule' => [open_rule])).worst_severity
+        assert_equal 1, audit_report(:firewall_permissive_rule, old.merge('firewallrule' => [rule])).passed.size
+      end
+
+      # Neither endpoint exists: the older lists are the whole firewall, and
+      # an empty one is an answer.
+      def test_an_older_controller_with_no_rules_is_judged_not_skipped
+        old    = { 'firewall-policies' => 404, 'firewall/zone' => 404 }
+        groups = { 'firewallgroup' => [{ '_id' => 'g1', 'name' => 'G' }] }
+
+        %i[firewall_permissive_rule firewall_rule_logging].each do |id|
+          assert_equal 1, audit_report(id, old).passed.size, id
+        end
+        assert_equal 1, audit_report(:firewall_unused_group, old.merge(groups)).findings.size
+      end
+
+      def test_missing_policies_are_not_explained_by_zones_that_were_refused
+        refused = { 'firewall-policies' => 404, 'firewall/zone' => 403 }
+
+        assert_equal 1, audit_report(:firewall_rule_logging, refused).skipped.size
+      end
+
+      # Zones in use mean leftover rules are not what the gateway follows.
+      def test_leftover_rules_are_not_judged_where_zones_exist
+        assert_equal 1, zone_report(:firewall_rule_logging, 404, 'firewallrule' => [rule]).skipped.size
+      end
+
+      def test_a_policy_that_only_looks_narrowed_is_permissive
+        spread = { to_ip: '0.0.0.0/1,128.0.0.0/1' }
+        except = policy(to_ip: '10.0.0.1')
+        except['destination']['match_opposite_ips'] = true
+
+        [policy(**spread), except, policy(to_port: '1-65535', protocol: 'tcp')].each do |wide|
+          assert_equal :high, zone_report(:firewall_permissive_rule, [wide]).worst_severity
+        end
+        assert_includes zone_report(:firewall_permissive_rule, [except]).findings.first.message, 'with exceptions'
+      end
+
+      def test_a_specific_icmp_type_or_ipsec_match_is_a_limit
+        [policy(protocol: 'icmp').merge('icmp_typename' => 'ECHO_REQUEST'),
+         policy(protocol: 'icmpv6').merge('icmp_v6_typename' => 'ECHO_REQUEST'),
+         policy.merge('match_ip_sec' => true)].each do |limited|
+          assert_equal 1, zone_report(:firewall_permissive_rule, [limited]).passed.size
+        end
+
+        # A type left behind by another protocol limits nothing.
+        stale = policy(protocol: 'tcp').merge('icmp_typename' => 'ECHO_REQUEST')
+        assert_equal 1, zone_report(:firewall_permissive_rule, [stale]).findings.size
+      end
+
+      def test_zones_with_neither_policies_nor_rules_are_skipped
+        groups = { 'firewallgroup' => [{ '_id' => 'g1', 'name' => 'G' }] }
+        %i[firewall_permissive_rule firewall_rule_logging firewall_unused_group].each do |id|
+          assert_equal 1, zone_report(id, [], groups).skipped.size, id
+        end
+
+        # Rules without policies are a controller not yet moved to zones.
+        built_in = { 'firewall/zone' => ZONE_LIST.select { |z| z['default_zone'] } }
+        assert_equal 1, zone_report(:firewall_rule_logging, [], built_in.merge('firewallrule' => [rule])).passed.size
+      end
+
+      def test_policies_that_fail_to_load_are_skipped_with_the_reason
+        open_rule = rule('action' => 'accept', 'ruleset' => 'WAN_IN')
+        [400, 500].each do |answer|
+          %i[firewall_permissive_rule firewall_rule_logging].each do |id|
+            report = zone_report(id, answer, 'firewallrule' => [open_rule])
+            assert_equal 1, report.skipped.size
+            assert_includes report.skipped.first.reason, "HTTP #{answer}"
+          end
+        end
+
+        # Zones only name the ends: the policy is still judged.
+        assert_equal 1, zone_report(:firewall_permissive_rule, [policy], 'firewall/zone' => 500).findings.size
+      end
+
+      def test_a_reply_that_is_no_list_is_never_a_pass
+        old = { 'firewall-policies' => 404, 'firewall/zone' => 404 }
+        [FakeTransport.bare({}), 403].each do |answer|
+          %i[firewall_permissive_rule firewall_rule_logging firewall_unused_group].each do |id|
+            assert_equal 1, audit_report(id, old.merge('firewallrule' => answer, 'firewallgroup' => answer)).skipped.size, id
+          end
+          assert_equal 1, audit_report(:wlan_encryption, 'wlanconf' => answer).skipped.size
+        end
+      end
+
+      # With no policies and zones that were not read, one older rule does not
+      # make this an older controller.
+      def test_leftover_rules_are_not_judged_when_the_zones_were_not_read
+        [401, 403, 500, FakeTransport.status(200, '<html>'), FakeTransport.bare({})].each do |answer|
+          extra = { 'firewallrule' => [rule], 'firewall/zone' => answer }
+          %i[firewall_permissive_rule firewall_rule_logging].each do |id|
+            assert_equal 1, zone_report(id, [], extra).skipped.size
+          end
+        end
+        assert_equal 1, zone_report(:firewall_rule_logging, [], 'firewallrule' => [rule], 'firewall/zone' => 404).passed.size
+      end
+
+      def test_policies_are_judged_without_the_older_rules
+        report = zone_report(:firewall_permissive_rule, [policy], 'firewallrule' => 403)
+        assert_equal 1, report.findings.size
+        assert_equal 1, zone_report(:firewall_rule_logging, [policy(action: 'block')], 'firewallrule' => 403).findings.size
+      end
+
+      def test_anon_hides_custom_zone_and_policy_names_in_their_own_finding_only
+        own    = [{ '_id' => 'cam', 'name' => 'port', 'default_zone' => false }, ZONE_LIST[0]]
+        report = zone_report(:firewall_permissive_rule, [policy], 'firewall/zone' => own)
+        other  = Finding.new(check_id: :x, severity: :low, message: 'A port is open', evidence: { 'port' => 'port' })
+        both   = Report.new(results: report.results + [Result.fail(Registry.find(:wlan_encryption), [other])], suppressed: 0)
+
+        Renderer::FORMATS.each do |format|
+          out = Renderer.render(both, format: format, anon: Anonymizer.new(true))
+          refute_includes out, 'from port'
+          assert_includes out, 'to Internal'
+          assert_includes out, 'A port is open'
+        end
+        found, untouched = JSON.parse(Renderer.render(both, format: 'json', anon: Anonymizer.new(true)))['findings']
+        assert_match(/\AName-\d+\z/, found['evidence']['from'])
+        assert_includes found['message'], "from #{found['evidence']['from']} to Internal"
+        assert_equal 'Internal', found['evidence']['to']
+        assert_equal({ 'port' => 'port' }, untouched['evidence'])
+
+        logging = zone_report(:firewall_rule_logging, [policy(action: 'block').merge('name' => 'Block Bob')])
+        refute_includes Renderer.render(logging, format: 'json', anon: Anonymizer.new(true)), 'Bob'
+        assert_includes Renderer.render(logging, format: 'json'), 'Block Bob'
+      end
+
+      # A zone somebody made means the move to zones has happened.
+      def test_leftover_rules_are_not_judged_beside_a_custom_zone
+        assert_equal 1, zone_report(:firewall_rule_logging, [], 'firewallrule' => [rule]).skipped.size
+      end
+
+      def test_the_permissive_finding_names_a_limited_protocol
+        message = ->(p) { zone_report(:firewall_permissive_rule, [p]).findings.first.message }
+
+        assert_includes message[policy], 'allows anything from'
+        assert_includes message[policy(protocol: 'icmp')], 'allows all icmp traffic from'
+        assert_includes message[policy(protocol: 'tcp').merge('match_opposite_protocol' => true)],
+                        'allows everything but tcp traffic from'
+      end
+
+      def test_unused_groups_are_not_judged_on_a_zone_controller
+        report = zone_report(:firewall_unused_group, [policy], 'firewallgroup' => [{ '_id' => 'g1', 'name' => 'G' }])
+
+        assert_equal 1, report.skipped.size
+        assert_empty report.findings
+      end
+
+      def test_no_groups_at_all_is_a_pass_whatever_the_policies
+        assert_equal 1, zone_report(:firewall_unused_group, [policy]).passed.size
+      end
+
       # --- admins ------------------------------------------------------------
 
       def test_an_admin_without_two_factor_is_reported

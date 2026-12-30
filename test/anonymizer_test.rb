@@ -41,6 +41,46 @@ module UiManage
       assert_equal first, anon.device_name('Shared')
     end
 
+    def test_ipv6_addresses_are_found_in_text
+      hidden = anon.address('fd12:3456::9')
+      assert_equal hidden, anon.address('FD12:3456:0:0:0:0:0:9'), 'the same address written out'
+
+      ['to fd12:3456::9', 'to fd12:3456::9.', 'fd12:3456::9: blocked', '[fd12:3456::9]:443', 'dst:fd12:3456::9',
+       'fd12:3456::9/64', 'a fd12:3456:0:0:0:0:0:9 b', '(FD12:3456::9)'].each do |text|
+        out = anon.scrub(text)
+        assert_includes out, hidden, text
+        refute_match(/fd12/i, out)
+      end
+      refute_includes anon.scrub('at fdab::cafe'), 'cafe'
+      refute_includes anon.scrub('at ::ffff:10.9.8.7'), '10.9.8.7'
+    end
+
+    def test_an_ipv6_address_has_one_placeholder_wherever_it_is
+      assert_equal anon.address('fd12::9'), anon.ip('fd12::9')
+      assert_equal anon.ip('FD12::9'), anon.scrub('fd12::9')
+      assert_equal 'fd12::9', Anonymizer.new(false).ip('fd12::9')
+      assert_nil anon.ip(nil)
+    end
+
+    def test_a_reason_does_not_name_the_controller
+      curl = 'curl failed (exit 7): curl: (7) Failed to connect to unifi.lan port 443: Connection refused'
+
+      assert_equal 'curl failed (exit 7)', anon.reason(curl)
+      assert_equal 'not read (curl failed (exit 7)).', anon.reason("not read (#{curl}).")
+      refute_includes anon.reason('no route to 10.9.8.7'), '10.9.8.7'
+      assert_equal '/x unavailable (HTTP 403)', anon.reason('/x unavailable (HTTP 403)')
+      assert_equal curl, Anonymizer.new(false).reason(curl)
+      assert_nil anon.reason(nil)
+    end
+
+    def test_what_only_looks_like_ipv6_is_left_alone
+      ['22:00', '22:00:15', '22:00-06:00', '2026-12-30T22:00:15', 'a::b', 'Net::HTTP', 'A::B::C', '::', '::/0', 'x: y: z', 'tcp:80:443'].each do |text|
+        assert_equal text, anon.scrub(text)
+      end
+      assert_equal anon.mac('aa:bb:cc:dd:ee:ff'), anon.scrub('aa:bb:cc:dd:ee:ff')
+      refute_includes anon.scrub('AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89'), '2001:db8', 'a fingerprint'
+    end
+
     # A finding that names an SSID must be anonymised the same way as the
     # column that named it.
     def test_a_registered_name_is_replaced_wherever_it_appears_in_text

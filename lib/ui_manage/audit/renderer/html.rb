@@ -105,15 +105,15 @@ module UiManage
           meta << "subject <code>#{h(subject_of(finding))}</code>" unless finding.subject.nil?
           fix  = remediate? && finding.remediation ? %(<p class="meta">Fix: #{h(finding.remediation)}</p>) : ''
 
-          %(<div class="finding" style="--hue: #{hue}"><p>#{h(scrub(finding.message))}</p>) +
+          %(<div class="finding" style="--hue: #{hue}"><p>#{h(message_of(finding))}</p>) +
             %(<p class="meta">#{meta.join(' · ')}</p>#{fix}</div>)
         end
 
         # Its own section, with the distinction spelled out — a reader
         # skimming a report must not take these for passes.
         def not_checked_block
-          items = report.skipped.map { |r| "<li><code>#{h(r.check.id)}</code> — #{h(r.reason)}</li>" } +
-                  report.errored.map { |r| "<li><code>#{h(r.check.id)}</code> — <strong>errored</strong>: #{h(r.reason)}</li>" }
+          items = report.skipped.map { |r| "<li><code>#{h(r.check.id)}</code> — #{h(reason_of(r))}</li>" } +
+                  report.errored.map { |r| "<li><code>#{h(r.check.id)}</code> — <strong>errored</strong>: #{h(reason_of(r))}</li>" }
 
           %(<h2>Not checked</h2><p class="note">These checks could not run. They are not passes.</p>) +
             "<ul>#{items.join}</ul>"

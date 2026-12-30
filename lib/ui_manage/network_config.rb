@@ -152,6 +152,14 @@ module UiManage
       [ipv4(start, what: 'DHCP start').to_s, ipv4(stop, what: 'DHCP stop').to_s]
     end
 
+    # The network an untouched switch port is on: the built-in LAN, which
+    # cannot be deleted. When no network says so, the only untagged LAN. nil
+    # rather than a guess when that leaves more than one.
+    def default_network(nets)
+      lans = nets.select { |n| PURPOSES.include?(n['purpose'] || 'corporate') && n['vlan'].to_s.empty? }
+      [lans.select { |n| n['attr_no_delete'] }, lans].find { |found| found.size == 1 }&.first
+    end
+
     def validated_vlan(value)
       vlan = Integer(value, exception: false)
       raise Invalid, "VLAN #{value.inspect} must be a number between #{VLAN_RANGE.min} and #{VLAN_RANGE.max}" unless vlan && VLAN_RANGE.cover?(vlan)
