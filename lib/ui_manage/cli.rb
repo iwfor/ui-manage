@@ -6,6 +6,8 @@ module UiManage
   class CLI < Thor
     include AuditViews
     include ManageActions
+    include FirewallActions
+    include PortActions
 
     # Appended to an address the controller has reserved for the client.
     RESERVED_MARK = ' *'.freeze
@@ -29,8 +31,9 @@ module UiManage
 
     # Groups commands into three tiers, separated by blank lines: control
     # commands (`help`, `login`, `use-device`, `remove-device`), then the
-    # whole-network commands (`audit`, `report`), then the individual read
-    # commands alphabetically.
+    # whole-network commands (`audit`, `report`), then every other command
+    # alphabetically, so the ones that change something (`zone-create`) sit
+    # beside the one that shows it (`zones`).
     def self.sort_commands!(list)
       control = %w[help login use-device remove-device]
       report  = %w[audit report]
@@ -632,13 +635,48 @@ module UiManage
     # Firewall
     # -------------------------------------------------------------------------
 
-    desc 'firewall', 'Show firewall rules'
-    output_options
-    option :ruleset, aliases: '-r', type: :string,  desc: 'Filter by ruleset (WAN_IN, WAN_OUT, LAN_IN, etc.)'
-    option :enabled, aliases: '-e', type: :boolean, desc: 'Show only enabled rules'
+    desc 'firewall', 'Show firewall policies (or rules, on an older controller)'
+    long_desc <<~DESC
+      On a controller with a zone-based firewall (Network 9 and later), shows
+      the policies you made: what each does, between which zones, and for
+      which address, client, network, and port. An "Other Limits" column
+      appears when a policy has a schedule or another limit most do not.
+      UniFi's own (predefined) policies are only counted; --all lists them
+      too. --json follows the same choice.
+
+      Policies are listed by zone pair, then by index. The gateway tries them
+      in index order and the first match decides.
+
+      On an older controller it shows the firewall rules instead. --ruleset
+      works only there. If policies cannot be read and the older list is
+      empty, the command says so: that is not the same as having no rules.
+      With --json the reason goes to stderr, and stdout holds an object in
+      place of the list: the reason under "unavailable", and any older rules
+      under "older_rules".
+
+      --anon needs the names of your clients, networks, and zones to know what
+      to hide. If they cannot be read, no policy or rule is shown.
+    DESC
+    output_options anon: 'Replace addresses, clients, networks, and your own zone names with friendly placeholders'
+    option :all,     aliases: '-a', type: :boolean, default: false, desc: "Include UniFi's own (predefined) policies"
+    option :ruleset, aliases: '-r', type: :string,  desc: 'Older controllers only: filter by ruleset (WAN_IN, WAN_OUT, LAN_IN, etc.)'
+    option :enabled, aliases: '-e', type: :boolean, desc: 'Show only enabled policies or rules'
     option :sort,    aliases: '-s', type: :string,  desc: 'Sort by column name (or a unique fragment of one)'
     def firewall
-      show_firewall
+      show_firewall(anon: Anonymizer.new(options[:anon]))
+    end
+
+    desc 'zones', 'Show firewall zones'
+    long_desc <<~DESC
+      Every zone of a zone-based firewall (Network 9 and later): whether it is
+      built in or your own, the networks in it, and how many of your own
+      policies use it. Put a network in a zone with `vlan-set NETWORK --zone
+      NAME`.
+    DESC
+    output_options anon: 'Replace network names and your own zone names with friendly placeholders'
+    option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
+    def zones
+      show_zones(anon: Anonymizer.new(options[:anon]))
     end
 
     # -------------------------------------------------------------------------
@@ -707,6 +745,15 @@ module UiManage
     # -------------------------------------------------------------------------
 
     desc 'ports', 'Show what is connected to each switch/gateway port'
+    long_desc <<~DESC
+      Every port: its state, the network it is on, its speed and PoE, and what
+      is connected.
+
+      Network is the port's native (untagged) network: the default network
+      unless the port sets another. "(no tagged VLANs)" marks a port that
+      blocks every other VLAN. Change it with `port-set`. On a gateway, "WAN"
+      marks an internet port, and "-" a port it does not say enough about.
+    DESC
     output_options anon: 'Replace MAC addresses and IP addresses with friendly placeholders'
     option :up,   aliases: '-u', type: :boolean, desc: 'Show only ports that are up', default: false
     option :sort, aliases: '-s', type: :string,  desc: 'Sort by column name (or a unique fragment of one)'
@@ -796,6 +843,9 @@ module UiManage
       Lists every wired and wireless client the controller currently knows
       about: name, IP, MAC, connection type, what switch port or access point
       (and SSID) it's connected through, wireless signal, and last-seen time.
+
+      After a client moves to another network, the controller can go on
+      showing its old IP and network for some minutes.
 
       PATTERN, if given, filters to clients whose name, hostname, or IP
       contains it (case-insensitive substring match).
@@ -915,10 +965,13 @@ module UiManage
     desc 'vlan-delete NAME', 'Delete a network (VLAN)'
     map 'vlan-delete' => :vlan_delete
     long_desc <<~DESC
-      Deletes a network. Refuses while any wireless network or pinned client
-      still uses it, and lists them so they can be moved first. Asks for
-      confirmation on an interactive terminal; pass --yes to skip that, which
-      is also required when there is no terminal to ask.
+      Deletes a network. Refuses while a wireless network, a pinned client, a
+      switch port (itself or through its port profile), or one of your
+      firewall policies still uses it, and lists them so they can be moved
+      first. Also refuses when the wireless networks, clients, or devices
+      cannot be read. If only the policies or port profiles cannot, it says so
+      and goes on. Asks for confirmation on an interactive terminal; pass --yes to
+      skip that, which is also required when there is no terminal to ask.
     DESC
     option :device, aliases: '-d', type: :string,  desc: 'Device name (uses default if omitted)'
     option :yes,    aliases: '-y', type: :boolean, default: false, desc: 'Delete without asking'
@@ -949,9 +1002,13 @@ module UiManage
 
         ui-manage pin aa:bb:cc:dd:ee:ff --network IoT
 
-      The change applies the next time the client connects. A wired client
-      only lands on the VLAN if its switch port carries that VLAN, which
-      means a trunk (or "all") port profile rather than a single native VLAN.
+      The change applies the next time the client connects.
+
+      For a wired client, setting the network of its switch port can be the
+      safer choice. On a USW Flex 2.5G 8 PoE a pinned camera became
+      unreachable, and setting the port's network fixed it:
+
+        ui-manage port-set "Garage Flex:2" --network Cameras
     DESC
     option :device,  aliases: '-d', type: :string,  desc: 'Device name (uses default if omitted)'
     option :vlan,    type: :numeric, desc: 'VLAN tag of the network to pin to (0 for the untagged network)'
@@ -1077,6 +1134,201 @@ module UiManage
     end
 
     # -------------------------------------------------------------------------
+    # Management: firewall zones and policies
+    # -------------------------------------------------------------------------
+
+    desc 'zone-create NAME', 'Create a firewall zone'
+    map 'zone-create' => :zone_create
+    long_desc <<~DESC
+      Creates an empty zone. Needs a zone-based firewall (Network 9 and later).
+
+      A new zone starts with these defaults: Internal -> zone is blocked;
+      zone -> Gateway and zone -> External are allowed. Change that with
+      `policy-create`. Then put a network in the zone:
+
+        ui-manage zone-create Cameras
+
+        ui-manage vlan-set CamNet --zone Cameras
+    DESC
+    option :device, aliases: '-d', type: :string, desc: 'Device name (uses default if omitted)'
+    def zone_create(name)
+      create_zone(name)
+    end
+
+    desc 'zone-set NAME', 'Rename a firewall zone'
+    map 'zone-set' => :zone_set
+    long_desc <<~DESC
+      Renames one of your own zones. NAME is its full name or a unique part of
+      it. Built-in zones cannot be changed.
+
+        ui-manage zone-set Cameras --rename Security
+    DESC
+    option :device, aliases: '-d', type: :string, desc: 'Device name (uses default if omitted)'
+    option :rename, type: :string, desc: 'New name for the zone'
+    def zone_set(name)
+      rename_zone(name)
+    end
+
+    desc 'zone-delete NAME', 'Delete a firewall zone'
+    map 'zone-delete' => :zone_delete
+    long_desc <<~DESC
+      Deletes one of your own zones. Refuses while a network is in it or one
+      of your policies uses it, and lists them, or when the networks or
+      policies cannot be read. Built-in zones cannot be deleted. Asks first;
+      --yes skips that, and is required when there is no terminal to ask on.
+    DESC
+    option :device, aliases: '-d', type: :string,  desc: 'Device name (uses default if omitted)'
+    option :yes,    aliases: '-y', type: :boolean, default: false, desc: 'Delete without asking'
+    def zone_delete(name)
+      delete_zone(name)
+    end
+
+    # The settings policy-create and policy-set share.
+    def self.policy_options(required: false)
+      option :device,         aliases: '-d', type: :string, desc: 'Device name (uses default if omitted)'
+      option :action,         type: :string, required: required, desc: "What to do: #{FirewallPolicy::ACTIONS.join(' or ')}"
+      option :from,           type: :string, required: required, desc: 'Zone the traffic comes from'
+      option :to,             type: :string, required: required, desc: 'Zone the traffic goes to'
+      option :from_ip,        type: :string, desc: 'Source IPv4 address or CIDR range (comma-separated for several)'
+      option :to_ip,          type: :string, desc: 'Destination IPv4 address or CIDR range (comma-separated for several)'
+      option :from_client,    type: :string, desc: 'Source client by name, hostname, MAC, or IP'
+      option :from_port,      type: :string, desc: 'Source ports, e.g. 443, 8000-8010, or 80,443'
+      option :to_port,        type: :string, desc: 'Destination ports, e.g. 443, 8000-8010, or 80,443'
+      option :protocol,       type: :string, desc: "Protocol: #{FirewallPolicy::PROTOCOLS.join(', ')}"
+      option :log,            type: :boolean, desc: 'Log matching traffic (--no-log to stop)'
+      option :states,         type: :string,
+                              desc: 'Connection states: all, or any of new, established, related, invalid (comma-separated)'
+      option :return_traffic, type: :boolean, desc: 'Allow only: let replies back (--no-return-traffic to not)'
+    end
+
+    desc 'policy-create NAME', 'Create a firewall policy between two zones'
+    map 'policy-create' => :policy_create
+    long_desc <<~DESC
+      Allows or blocks traffic from one zone to another. Needs a zone-based
+      firewall (Network 9 and later). `zones` lists the zones.
+
+        ui-manage policy-create "Cameras block LAN" --action block --from Cameras --to Internal --log
+
+        ui-manage policy-create "Cameras to NAS" --action allow --from Cameras --to Internal --to-ip 192.168.1.9 --to-port 445 --protocol tcp
+
+      Without an address, client, or port, a policy covers the whole zone.
+      Ports need --protocol tcp, udp, or tcp_udp; the default protocol is all.
+
+      An allow covers every connection state, and the controller adds a
+      "(Return)" policy so replies can come back; --no-return-traffic leaves
+      that out.
+
+      A block covers new and invalid connections only. Your policies come
+      before UniFi's own return-traffic policies, so a block on every state
+      would also drop the replies to connections you allow. --states all does
+      that anyway, with a warning.
+
+      Order matters: the first matching policy decides, and a new one goes
+      last among your own for its two zones. The command warns when an earlier
+      policy already decides everything the new one covers. To reorder them,
+      use the UniFi UI.
+    DESC
+    policy_options required: true
+    option :disabled, type: :boolean, default: false, desc: 'Create it turned off'
+    def policy_create(name)
+      create_policy(name)
+    end
+
+    desc 'policy-set NAME', "Change a firewall policy's settings"
+    map 'policy-set' => :policy_set
+    long_desc <<~DESC
+      Changes one or more settings of a policy you made, leaving the rest as
+      they are. NAME is its full name or a unique part of it. UniFi's own
+      (predefined) policies cannot be changed. When two policies share a name,
+      the command lists them with their ids: give the id instead.
+
+        ui-manage policy-set "Cameras to NAS" --to-ip 192.168.1.10
+
+        ui-manage policy-set "Cameras block LAN" --no-enabled
+
+      The settings are those of `policy-create`. Give "any" to lift a limit:
+      --to-ip any, --from-client any, --to-port any.
+
+      A new --action brings that action's own defaults for --states and
+      --return-traffic, unless you give them too.
+    DESC
+    policy_options
+    option :rename,  type: :string,  desc: 'New name for the policy'
+    option :enabled, type: :boolean, desc: 'Turn the policy on (--no-enabled turns it off)'
+    def policy_set(name)
+      update_policy(name)
+    end
+
+    desc 'policy-delete NAME', 'Delete a firewall policy'
+    map 'policy-delete' => :policy_delete
+    long_desc <<~DESC
+      Deletes a policy you made. UniFi's own (predefined) policies cannot be
+      deleted. Asks first; --yes skips that, and is required when there is no
+      terminal to ask on. To stop a policy without losing it, use
+      `policy-set NAME --no-enabled`.
+    DESC
+    option :device, aliases: '-d', type: :string,  desc: 'Device name (uses default if omitted)'
+    option :yes,    aliases: '-y', type: :boolean, default: false, desc: 'Delete without asking'
+    def policy_delete(name)
+      delete_policy(name)
+    end
+
+    # -------------------------------------------------------------------------
+    # Management: switch ports
+    # -------------------------------------------------------------------------
+
+    desc 'port-set DEVICE:PORT', 'Put a switch port on a network (VLAN)'
+    map 'port-set' => :port_set
+    long_desc <<~DESC
+      Sets the native network of a switch port: the network that whatever is
+      plugged in lands on. DEVICE is a device's full name or a unique part of
+      it; PORT is the number `ports` shows.
+
+        ui-manage port-set "Garage Flex:2" --network Cameras --tagged none
+
+      --tagged says what happens to every other VLAN on the port: "all" lets
+      them through tagged, "none" blocks them, which suits a port with one
+      ordinary device on it. Without it the port keeps what it has, and the
+      command says what that is. When that is a list of VLANs it cannot read,
+      or one that excludes the new network, it asks for --tagged instead.
+
+      Refuses an uplink port, a gateway's internet port (or one it does not
+      say is a LAN port), and a port with another UniFi device on it, because
+      the wrong network there cuts off everything behind it. Also refuses a
+      port that is turned off, which this would turn on. --force goes ahead
+      anyway.
+    DESC
+    option :device,  aliases: '-d', type: :string,  desc: 'Controller to use (uses default if omitted)'
+    option :network, type: :string, required: true, desc: 'Native network, by name'
+    option :tagged,  type: :string,  desc: 'Other VLANs on the port: all or none (default: keep what the port has)'
+    option :name,    type: :string,  desc: 'Name for the port'
+    option :force,   type: :boolean, default: false, desc: 'Change an uplink, a port with a UniFi device on it, or one turned off'
+    def port_set(port)
+      assign_port(port)
+    end
+
+    desc 'port-clear DEVICE:PORT', "Remove all of a switch port's own settings"
+    map 'port-clear' => :port_clear
+    long_desc <<~DESC
+      Removes everything set on one port — network, name, PoE mode, and any
+      other setting — so it goes back to the defaults, checks that the
+      controller did it, and prints what was removed. Other ports are left
+      alone.
+
+      Refuses an uplink port, a gateway's internet port (or one it does not
+      say is a LAN port), a port with another UniFi device on it, and a port
+      that is turned off (clearing it would turn it on), unless --force is
+      given. Asks first; --yes skips that, and is required when there is no
+      terminal to ask on.
+    DESC
+    option :device, aliases: '-d', type: :string,  desc: 'Controller to use (uses default if omitted)'
+    option :yes,    aliases: '-y', type: :boolean, default: false, desc: 'Clear without asking'
+    option :force,  type: :boolean, default: false, desc: 'Clear an uplink, a port with a UniFi device on it, or one turned off'
+    def port_clear(port)
+      clear_port(port)
+    end
+
+    # -------------------------------------------------------------------------
     # Report
     # -------------------------------------------------------------------------
 
@@ -1192,7 +1444,11 @@ module UiManage
         '--security' => WlanConfig::SECURITY.keys,
         '--pmf'      => WlanConfig::PMF_MODES,
         '--band'     => WlanConfig::BANDS + ['all'],
-        '--purpose'  => NetworkConfig::PURPOSES
+        '--purpose'  => NetworkConfig::PURPOSES,
+        '--action'   => FirewallPolicy::ACTIONS,
+        '--protocol' => FirewallPolicy::PROTOCOLS,
+        '--states'   => ['all'] + FirewallPolicy::STATES.map(&:downcase),
+        '--tagged'   => PortConfig::TAGGED.keys
       }
     end
 
@@ -1438,41 +1694,6 @@ module UiManage
       }
     end
 
-    def show_firewall(client: nil, anon: Anonymizer.new(false))
-      rules = with_client(client) { |c| c.firewall_rules }
-      rules = rules.select { |r| r['ruleset'] == options[:ruleset].upcase } if options[:ruleset]
-      rules = rules.select { |r| r['enabled'] } if options[:enabled]
-
-      return Formatter.json(anon.deep_scrub(rules)) if options[:json]
-
-      if rules.empty?
-        say 'No firewall rules found.'
-        return
-      end
-
-      rows = rules.map do |r|
-        src  = format_address(r['src_address'], r['src_firewallgroup_ids'], anon)
-        dst  = format_address(r['dst_address'], r['dst_firewallgroup_ids'], anon)
-        [
-          r['name'],
-          Formatter.enabled_badge(r['enabled']),
-          r['ruleset'],
-          r['rule_index'] || r['index'],
-          r['action'],
-          r['protocol'] || 'all',
-          src,
-          dst
-        ]
-      end
-
-      Formatter.table(
-        %w[Name Enabled Ruleset Index Action Protocol Source Destination],
-        rows,
-        title: 'Firewall Rules',
-        sort:  options[:sort]
-      )
-    end
-
     def show_port_forwards(client: nil, anon: Anonymizer.new(false))
       rules = with_client(client) { |c| c.port_forwards }
       rules = rules.select { |r| r['enabled'] } if options[:enabled]
@@ -1608,54 +1829,15 @@ module UiManage
       )
     end
 
-    # Turns PoE on/off for a single port, identified as "DEVICE:PORT" where
-    # DEVICE is a device's full name or a unique substring of one.
-    def toggle_port_power(spec, enabled:)
-      pattern, _, port_str = spec.rpartition(':')
-      abort 'Expected "DEVICE:PORT" (e.g. "Living Room:3").' if pattern.empty? || port_str.empty?
-
-      port_idx = Integer(port_str, exception: false)
-      abort "Invalid port number: #{port_str.inspect}" unless port_idx
-
-      client = resolve_client
-
-      with_client(client) do |c|
-        dev  = find_device_by_pattern(c.devices, pattern)
-        name = dev['name'] || dev['model']
-
-        port = (dev['port_table'] || []).find { |p| p['port_idx'] == port_idx }
-        abort "Port #{port_idx} not found on #{name}." unless port
-        abort "Port #{port_idx} on #{name} does not support PoE." unless port['poe_caps'].to_i > 0
-
-        c.set_port_poe(device: dev, port_idx: port_idx, enabled: enabled)
-
-        label = port['name'] ? "port #{port_idx} (#{port['name']})" : "port #{port_idx}"
-        say "Turned PoE #{enabled ? 'on' : 'off'} for #{name} #{label}."
-      end
-    end
-
-    # Matches a device by its full name, or by a substring of its name if
-    # exactly one device contains it.
-    def find_device_by_pattern(devs, pattern)
-      exact = devs.find { |d| d['name'] == pattern }
-      return exact if exact
-
-      matches = devs.select { |d| d['name']&.downcase&.include?(pattern.downcase) }
-      case matches.size
-      when 0
-        abort "No device matches #{pattern.inspect}."
-      when 1
-        matches.first
-      else
-        names = matches.map { |d| d['name'] || d['model'] }.join(', ')
-        abort "#{pattern.inspect} matches multiple devices (#{names}) — use a more specific pattern."
-      end
-    end
-
     def show_ports(client: nil, anon: Anonymizer.new(false))
+      client      ||= resolve_client
       devs, clients = with_client(client) { |c| [c.devices, c.clients] }
 
       return Formatter.json(anon.deep_scrub(devs)) if options[:json]
+
+      nets, unnamed = port_networks(client)
+      network_names = nets&.to_h { |n| [n['_id'], n['name']] }
+      default_name  = nets && NetworkConfig.default_network(nets)&.fetch('name')
 
       rows = []
       devs.each do |dev|
@@ -1699,6 +1881,7 @@ module UiManage
             port['port_idx'],
             port['name'],
             port['up'] ? 'up' : 'down',
+            port_network_label(dev, port, network_names, default_name),
             format_speed(port['speed']),
             port_poe_label(port),
             connected_label
@@ -1712,11 +1895,22 @@ module UiManage
       end
 
       Formatter.table(
-        %w[Device Port Name Status Speed PoE Connected],
+        %w[Device Port Name Status Network Speed PoE Connected],
         rows,
         title: 'Ports',
         sort:  options[:sort]
       )
+      Formatter.unavailable('Network names', anon.reason(unnamed)) if unnamed
+    end
+
+    # The networks, or nil and why they could not be read: they fill one
+    # column, and the rest is worth showing without it.
+    def port_networks(client)
+      with_client(client) do |c|
+        [c.networks, nil]
+      rescue Client::ApiError => e
+        [nil, e.message]
+      end
     end
 
     def show_storage(client: nil, anon: Anonymizer.new(false))
@@ -2030,6 +2224,21 @@ module UiManage
       "#{gbps_str} Gbps"
     end
 
+    # The network a port is natively on. A gateway's internet port is on none
+    # of them, and a port it says nothing about may be one. +names+ is nil
+    # when the networks could not be read.
+    def port_network_label(dev, port, names, default_name)
+      return 'disabled' if PortConfig.disabled?({}, port)
+      side = PortConfig.gateway_side(dev, port)
+      return 'WAN' if side == :wan
+      return '-' if side == :unknown || (side && port['is_uplink'])
+      return '?' if names.nil?
+
+      id   = port['native_networkconf_id'].to_s
+      name = id.empty? ? (default_name || '-') : (names[id] || "unknown (#{id})")
+      PortConfig.tagged_mode({}, port) == 'block_all' ? "#{name} (no tagged VLANs)" : name
+    end
+
     def port_poe_label(port)
       return '-' unless port['poe_caps'].to_i > 0 || port['port_poe']
       return 'off' unless port['poe_enable']
@@ -2048,13 +2257,6 @@ module UiManage
       parts << "#{hours}h" if hours > 0 || days > 0
       parts << "#{minutes}m"
       parts.join(' ')
-    end
-
-    def format_address(addr, group_ids, anon = Anonymizer.new(false))
-      parts = []
-      parts << anon.scrub(addr) unless addr.nil? || addr.empty?
-      parts << "group(#{Array(group_ids).join(',')})" if group_ids&.any?
-      parts.empty? ? 'any' : parts.join(', ')
     end
   end
 end

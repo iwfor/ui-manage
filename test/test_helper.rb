@@ -32,16 +32,40 @@ module UiManage
     # path. A value that is an Integer is served as that HTTP status, which is
     # how a test makes an endpoint unavailable; a callable is given the
     # request and its result served the same way, which is how a test answers
-    # a write differently from a read; anything else is served as a
-    # successful payload. Unlisted paths answer with an empty list.
+    # a write differently from a read; a ready-made FakeTransport response is
+    # served as it is; anything else is served as a successful payload, in the
+    # shape its API uses: bare JSON for v2 paths, the {meta, data} envelope for
+    # the rest. Unlisted paths answer with an empty list.
     def stub_transport(routes = {})
       FakeTransport.new do |req|
         key = routes.keys.find { |k| req.path.include?(k.to_s) }
         value = key ? routes[key] : []
-        value = value.call(req) if value.respond_to?(:call)
-        value.is_a?(Integer) ? FakeTransport.status(value) : FakeTransport.ok(value)
+        value = zone_write_error(req) || (value.respond_to?(:call) ? value.call(req) : value)
+        case value
+        when Integer                 then FakeTransport.status(value)
+        when CurlTransport::Response then value
+        else req.path.start_with?(Client::V2_PREFIX) ? FakeTransport.bare(value) : FakeTransport.ok(value)
+        end
       end
     end
+
+    ZONE_FIELDS = %w[_id name network_ids].freeze
+
+    # What Network 10.6 answers to a zone it does not like: a field it does
+    # not expect, one of its own included, or an update without the id.
+    def zone_write_error(req)
+      return unless %i[post put].include?(req.method) && req.path.include?(Client::V2_ENDPOINTS[:firewall_zones])
+
+      unknown = req.json_body.keys - ZONE_FIELDS
+      if unknown.any?
+        message = "JSON parse error: Unrecognized field \"#{unknown.first}\", not marked as ignorable"
+        return FakeTransport.bare({ 'message' => message }, status: 400)
+      end
+      500 if req.method == :put && !req.json_body.key?('_id')
+    end
+
+    # The requests that changed something. A refusal must leave this empty.
+    def writes(requests) = requests.reject { |r| r.method == :get }
 
     # A braceless trailing hash is captured as keywords under Ruby 3, and
     # keywords may have String keys — so `render(:wlans, 'wlanconf' => [...])` would

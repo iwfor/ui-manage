@@ -5,17 +5,20 @@ module UiManage
     # +subject+ names what the finding is about — an SSID, a device, a rule —
     # so findings can be suppressed individually and grouped in output.
     # +evidence+ carries the values the check actually read, so a reader can
-    # confirm the finding without re-running anything.
+    # confirm the finding without re-running anything. +names+ are the names a
+    # person chose that the message or evidence holds besides the subject:
+    # --anon replaces them in this finding, and nowhere else.
     class Finding
-      attr_reader :check_id, :severity, :subject, :message, :evidence, :remediation
+      attr_reader :check_id, :severity, :subject, :message, :evidence, :remediation, :names
 
-      def initialize(check_id:, severity:, message:, subject: nil, evidence: nil, remediation: nil)
+      def initialize(check_id:, severity:, message:, subject: nil, evidence: nil, remediation: nil, names: [])
         @check_id    = check_id
         @severity    = Severity.normalize(severity)
         @subject     = subject
         @message     = message
         @evidence    = evidence
         @remediation = remediation
+        @names       = names.compact
       end
 
       # Identifies this finding for suppression: the check alone when it has

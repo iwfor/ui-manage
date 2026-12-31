@@ -9,7 +9,7 @@ module UiManage
             'findings'    => findings.map { |f| finding_hash(f) },
             'not_checked' => (report.skipped + report.errored).map do |result|
               { 'check' => result.check.id.to_s, 'status' => result.status.to_s,
-                'reason' => result.reason }
+                'reason' => reason_of(result) }
             end
           }
           payload['resolved'] = resolved if resolved.any?
@@ -24,7 +24,8 @@ module UiManage
 
         def finding_hash(finding)
           hash = finding.to_h
-          hash['message'] = scrub(hash['message'])
+          hash['message'] = message_of(finding)
+          hash['evidence'] = evidence_of(finding) if hash.key?('evidence')
           hash['subject'] = subject_of(finding) unless finding.subject.nil?
           hash.delete('remediation') unless remediate?
           hash

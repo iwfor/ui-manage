@@ -3,8 +3,8 @@
 A command-line tool for querying and managing a UniFi controller (e.g. a UDM
 Pro) over its REST API — device identity, gateway/WAN status, connected
 clients, switch ports, firewall rules, port forwards, DHCP, and system health
-to read; networks (VLANs), client pinning, DHCP reservations, and wireless
-settings to change.
+to read; networks (VLANs), firewall zones and policies, switch ports, client
+pinning, DHCP reservations, and wireless settings to change.
 
 ## Setup
 
@@ -64,9 +64,13 @@ Run `bin/ui-manage help` for the full command list, or
 | `cpu` / `memory` / `storage` | System health |
 | `gateway` | Internet (WAN) status |
 | `clients [PATTERN]` | Every wired/wireless client on the network, with the VLAN each is on; `--wired`/`--wireless` filters by connection type |
-| `ports` | What's connected to each switch/gateway port |
+| `ports` | What's connected to each switch/gateway port, and the network it is on |
+| `port-set DEVICE:PORT` / `port-clear DEVICE:PORT` | Put a switch port on a network (VLAN), or remove all its own settings |
 | `power` | PoE devices/ports and their power state; `--on`/`--off "DEVICE:PORT"` toggles a port |
-| `firewall` | Firewall rules |
+| `firewall` | Your firewall policies, or the firewall rules on an older controller; `--all` adds UniFi's own policies |
+| `policy-create NAME` / `policy-set NAME` / `policy-delete NAME` | Create, change, and delete firewall policies between zones |
+| `zones` | Firewall zones, the networks in them, and how many of your policies use each |
+| `zone-create NAME` / `zone-set NAME` / `zone-delete NAME` | Create, rename, and delete firewall zones |
 | `port-forwards` | Port forwarding rules |
 | `dhcp` | DHCP network configuration, leases, and reservations |
 | `vlans` | Networks and VLANs with their segmentation settings and firewall zone |
@@ -124,6 +128,10 @@ by name first — the full name, or a unique part of it — and refuses to act
 on an ambiguous match, a WAN network, or a value it can validate as wrong,
 before anything is sent.
 
+When two records have the same name, such as one SSID on two bands, the command
+lists them with their ids; give the id in place of the name. For two clients
+that share a name or an address, give the MAC address.
+
 ### Networks (VLANs)
 
 ```
@@ -148,8 +156,11 @@ purpose itself); on an older controller it is the legacy `guest` purpose.
 guest network, which the zone already keeps from the LAN. `--zone NAME` puts
 a network in any zone (`vlans` shows which zone each is in).
 
-`vlan-delete` refuses while a wireless network or a pinned client still
-uses the network, and lists them.
+`vlan-delete` refuses while a wireless network, a pinned client, a switch
+port (itself or through its port profile), or one of your firewall policies
+still uses the network, and lists them. It also refuses when the wireless
+networks, clients, or devices cannot be read. If only the policies or port
+profiles cannot, it says so and goes on.
 
 ### Pinning clients to a VLAN
 
@@ -162,9 +173,84 @@ bin/ui-manage unpin "Living Room TV"
 
 A pin is UniFi's per-client network override: the client lands on that
 network whatever SSID or switch port it arrives through, from its next
-connection. A wired client only lands on the VLAN if its switch port carries
-it (a trunk or "all" port profile rather than a single native VLAN). A client
-may be given by name, hostname, MAC address, or IP address.
+connection. A client may be given by name, hostname, MAC address, or IP
+address.
+
+For a wired client, setting the network of its switch port (see "Switch
+ports" below) can be the safer choice. On a USW Flex 2.5G 8 PoE a pinned
+camera became unreachable, and setting the port's network fixed it.
+
+After a client moves, `clients` can go on showing its old IP and network for
+some minutes.
+
+### Switch ports
+
+```
+bin/ui-manage ports                                             # the Network column
+bin/ui-manage port-set "Garage Flex:2" --network Cameras --tagged none --name "Side Camera"
+bin/ui-manage port-clear "Garage Flex:2"                        # asks; --yes to skip
+```
+
+`port-set` sets a port's native network: the one that whatever is plugged in
+lands on. `--tagged none` blocks every other VLAN on the port, which suits a
+port with one ordinary device on it; `--tagged all` lets them through. Without
+`--tagged` the port keeps what it has, and the command says what that is.
+
+`port-clear` removes everything set on that one port — network, name, PoE
+mode, and any other setting — checks that the controller did it, and prints
+what it removed.
+
+Both refuse an uplink port, a gateway's internet port, and a port with another
+UniFi device on it, because a mistake there cuts off everything behind it. A
+gateway port counts as an internet port unless the gateway says it is a LAN
+port; `ports` shows internet ports as `WAN`. Both also refuse a port that is
+turned off, because they would turn it on. `--force` goes ahead anyway.
+
+### Firewall zones and policies
+
+These need a zone-based firewall (Network 9 and later).
+
+```
+bin/ui-manage zones
+bin/ui-manage zone-create Cameras
+bin/ui-manage vlan-set CamNet --zone Cameras
+bin/ui-manage zone-set Cameras --rename Security
+bin/ui-manage zone-delete Security       # refuses while anything still uses it
+
+bin/ui-manage firewall                   # your own policies; --all for UniFi's too
+bin/ui-manage policy-create "Laptop to cameras" --action allow \
+    --from Internal --to Cameras --from-client "Work Laptop" --to-port 443 --protocol tcp
+bin/ui-manage policy-create "Cameras block LAN" --action block --from Cameras --to Internal --log
+bin/ui-manage policy-set "Cameras block LAN" --no-enabled
+bin/ui-manage policy-delete "Laptop to cameras"
+```
+
+A new zone can reach the gateway and the internet; traffic to it from Internal
+is blocked until a policy allows it.
+
+A policy covers the whole of both zones unless it is narrowed. `--from-ip` and
+`--to-ip` take IPv4 addresses and CIDR ranges, `--from-client` a client, and
+`--from-port` and `--to-port` ports (`443`, `8000-8010`, `80,443`), which need
+`--protocol` tcp, udp, or tcp_udp. In `policy-set`, `any` lifts a limit:
+`--to-ip any`.
+
+What the two actions do unless told otherwise:
+
+| | Connection states | Replies |
+| --- | --- | --- |
+| `allow` | all | let back: the controller adds a "(Return)" policy; `--no-return-traffic` leaves it out |
+| `block` | new and invalid | not touched, so connections you allow keep working |
+
+A block on every state (`--states all`) also drops the replies to connections
+that other policies allow, because your policies come before UniFi's own
+return-traffic ones. The command warns when you ask for it.
+
+**Order matters.** The first matching policy decides, and a new one goes last
+among your own for its two zones. An allow added after a block of the whole
+zone never does anything; the command warns when it sees that. Changing the
+order is not supported here — use the UniFi UI.
+
+Only your own zones and policies can be changed or deleted.
 
 ### Naming a client
 
@@ -356,15 +442,17 @@ chat. Checks that must reason about a secret (passphrase length, say) see
 the raw value internally — redaction happens where output is rendered.
 
 `--anon`/`--anonymous` additionally replaces identifying values with
-realistic-looking placeholders: IP addresses (from the RFC 5737
-documentation ranges), MAC addresses (from a locally-administered prefix
-never assigned to real hardware), serial numbers, SSIDs, device and client
+realistic-looking placeholders: IP addresses (from the RFC 5737 and
+RFC 3849 documentation ranges), MAC addresses (from a locally-administered
+prefix never assigned to real hardware), serial numbers, SSIDs, device and client
 names, and administrator names and email addresses.
 
 The same real value always maps to the same placeholder within one run, so
 entries stay cross-referenceable across sections — and a name replaced in
 one column is replaced everywhere it appears in free text, including inside
-audit findings.
+audit findings. The names that `firewall` looks up (every client, network, and
+zone) are replaced in its own output only. If they cannot be read,
+`firewall --anon` shows no policies rather than let a name through.
 
 Between the two, `--json --anon` is a safe way to capture real controller
 output for a bug report, or as a fixture to develop a check against.
@@ -394,6 +482,12 @@ it. Those endpoints are treated as optional. When one is refused (HTTP
 401/403/404, or an `api.err.NoPermission` response), the reason is recorded
 and the checks that depend on it are reported as skipped rather than passing
 silently or failing the whole run.
+
+The older firewall rule list is empty on a controller with a zone-based
+firewall. So when the zone policies cannot be read, `firewall` says that
+rather than "no rules", and the firewall checks are skipped. On such a
+controller they judge only your own policies, not UniFi's. Unused firewall
+groups are not judged there at all.
 
 Core endpoints — devices, clients, networks, firewall rules, port forwards,
 DHCP — are not optional; a failure there is a real error.
@@ -479,7 +573,7 @@ the whole report.
 
 ```
 bundle install
-bundle exec rake test      # 404 tests, no network
+bundle exec rake test      # 683 tests, no network
 bundle exec rake catalog   # regenerate the check table above
 ```
 

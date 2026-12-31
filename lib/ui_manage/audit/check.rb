@@ -113,13 +113,14 @@ module UiManage
         section[present]
       end
 
-      def finding(message:, subject: nil, severity: nil, evidence: nil)
+      def finding(message:, subject: nil, severity: nil, evidence: nil, names: [])
         findings << Finding.new(
           check_id:    self.class.id,
           severity:    severity || self.class.severity,
           subject:     subject,
           message:     message,
           evidence:    evidence,
+          names:       names,
           remediation: self.class.remediation
         )
       end

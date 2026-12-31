@@ -49,8 +49,6 @@ module UiManage
       { NETWORKS => networks, ZONES => zones, WLANS => wlans, USERS => users }.merge(extra)
     end
 
-    def writes(requests) = requests.reject { |r| r.method == :get }
-
     # --- vlan-create ----------------------------------------------------------
 
     def test_vlan_create_posts_a_full_network_record
@@ -94,6 +92,19 @@ module UiManage
       body = writes(requests).first.json_body
       assert_equal 'guest', body['purpose']
       refute body.key?('firewall_zone_id')
+    end
+
+    def test_vlan_create_guest_does_not_take_unread_zones_for_none
+      [401, 403, 500, FakeTransport.bare({})].each do |answer|
+        out, requests, status = perform(:vlan_create, routes(ZONES => answer), args: ['Guest'], vlan: 20,
+                                                                               subnet: '192.168.20.1/24', guest: true)
+        assert_equal 1, status
+        assert_empty writes(requests)
+        assert_match(/HTTP|not a list/, out)
+      end
+
+      _, requests, = perform(:vlan_create, routes(ZONES => 403), args: ['Plain'], vlan: 20, subnet: '192.168.20.1/24')
+      assert_equal 1, writes(requests).size, 'an ordinary network needs no zone'
     end
 
     def test_vlan_create_refuses_a_zone_the_controller_lacks
@@ -200,6 +211,91 @@ module UiManage
       assert_includes out, 'printer'
     end
 
+    def port_on(key)
+      [{ '_id' => 'd1', 'name' => 'Shed Switch', 'port_overrides' => [{ 'port_idx' => 4, key => 'lab' }] },
+       { '_id' => 'd2', 'name' => 'Bare', 'port_overrides' => nil }]
+    end
+
+    def test_vlan_delete_refuses_a_network_a_switch_port_uses
+      %w[native_networkconf_id voice_networkconf_id].each do |key|
+        out, requests, status = perform(:vlan_delete, routes('stat/device' => port_on(key)), args: ['Lab'], yes: true)
+
+        assert_equal 1, status
+        assert_empty writes(requests)
+        assert_includes out, 'Shed Switch port 4'
+      end
+    end
+
+    def profiled(where)
+      dev = { '_id' => 'd1', 'name' => 'Shed Switch', 'port_overrides' => [], 'port_table' => [{ 'port_idx' => 4 }] }
+      dev.merge(where => [{ 'port_idx' => 4, 'portconf_id' => 'pf' }])
+    end
+
+    def test_vlan_delete_refuses_a_network_a_port_uses_through_its_profile
+      %w[port_overrides port_table].product(%w[native_networkconf_id voice_networkconf_id]).each do |where, key|
+        extra = { 'stat/device' => [profiled(where)], 'rest/portconf' => [{ '_id' => 'pf', 'name' => 'Benches', key => 'lab' }] }
+        out, requests, status = perform(:vlan_delete, routes(extra), args: ['Lab'], yes: true)
+
+        assert_equal 1, status
+        assert_empty writes(requests)
+        assert_includes out, "Shed Switch port 4 uses it through the port profile 'Benches'"
+      end
+    end
+
+    # What uses the network must have been read, not merely not been found.
+    def test_vlan_delete_refuses_when_its_uses_were_not_read
+      odd = FakeTransport.bare({})
+      [['rest/user', odd], ['stat/device', odd], ['rest/wlanconf', odd], ['rest/wlanconf', 403],
+       ['rest/networkconf', odd]].each do |endpoint, answer|
+        out, requests, status = perform(:vlan_delete, routes(endpoint => answer), args: ['Lab'], yes: true)
+
+        assert_equal 1, status, endpoint
+        assert_empty writes(requests)
+        assert_includes out, 'unavailable'
+      end
+    end
+
+    def test_vlan_delete_says_when_port_profiles_could_not_be_checked
+      [403, 500, []].each do |answer|
+        extra = { 'stat/device' => [profiled('port_overrides')], 'rest/portconf' => answer }
+        out, requests, status = perform(:vlan_delete, routes(extra), args: ['Lab'], yes: true)
+
+        assert_equal 0, status
+        assert_equal 1, writes(requests).size
+        assert_match(/Note: port profiles could not be checked/, out)
+      end
+
+      out, = perform(:vlan_delete, routes('rest/portconf' => 403), args: ['Lab'], yes: true)
+      refute_includes out, 'port profiles', 'no port has one'
+    end
+
+    def naming_lab(**extra)
+      [{ '_id' => 'p', 'name' => 'Lab out', 'predefined' => false,
+         'source' => { 'zone_id' => 'z-int', 'matching_target' => 'NETWORK', 'network_ids' => ['lab'] },
+         'destination' => { 'zone_id' => 'z-hot' } }.merge(extra)]
+    end
+
+    def test_vlan_delete_refuses_a_network_a_policy_names
+      out, requests, status = perform(:vlan_delete, routes('firewall-policies' => naming_lab), args: ['Lab'], yes: true)
+
+      assert_equal 1, status
+      assert_empty writes(requests)
+      assert_includes out, "policy 'Lab out'"
+    end
+
+    # Unread policies are worth saying, not worth stopping for.
+    def test_vlan_delete_goes_ahead_when_policies_cannot_be_read
+      [403, 500].each do |answer|
+        out, requests, status = perform(:vlan_delete, routes('firewall-policies' => answer), args: ['Lab'], yes: true)
+        assert_equal 0, status
+        assert_equal 1, writes(requests).size
+        assert_includes out, 'could not be checked'
+      end
+
+      out, = perform(:vlan_delete, routes('firewall-policies' => 404, ZONES => 404), args: ['Lab'], yes: true)
+      refute_includes out, 'could not be checked'
+    end
+
     def test_vlan_delete_refuses_a_network_a_wlan_uses
       out, requests, status = perform(:vlan_delete, routes, args: ['Default'], yes: true)
 
@@ -246,10 +342,134 @@ module UiManage
       assert_includes out, 'matches multiple'
     end
 
-    def test_pin_warns_that_a_wired_client_needs_a_trunk_port
+    def test_pin_points_a_wired_client_to_port_set
       out, = perform(:pin, routes, args: ['printer'], vlan: 40)
+      assert_includes out, 'USW Flex 2.5G 8 PoE'
+      assert_includes out, 'port-set "DEVICE:PORT" --network "Lab"'
 
-      assert_includes out, 'switch port carries that VLAN'
+      out, = perform(:pin, routes, args: ['Living Room TV'], vlan: 40)
+      refute_includes out, 'port-set'
+    end
+
+    # A custom zone has no key, which must not equal an empty name.
+    def test_an_empty_zone_name_matches_no_zone
+      custom = [{ '_id' => 'z1', 'name' => 'Cams', 'zone_key' => nil, 'network_ids' => [] }]
+      out, requests, status = perform(:vlan_set, routes(ZONES => custom), args: ['Lab'], zone: '')
+
+      assert_equal 1, status
+      assert_empty writes(requests)
+      assert_includes out, 'No firewall zone matches'
+    end
+
+    def test_an_empty_client_name_matches_no_client
+      out, requests, status = perform(:pin, routes, args: [''], vlan: 40)
+
+      assert_equal 1, status
+      assert_empty writes(requests)
+      assert_includes out, 'Give a client'
+    end
+
+    # Two networks of one name would otherwise be guessed between.
+    def test_a_name_two_networks_share_is_refused
+      twins = networks + [{ '_id' => 'iot2', 'name' => 'IoT', 'purpose' => 'corporate', 'vlan' => 31 }]
+      out, requests, status = perform(:vlan_set, routes(NETWORKS => twins), args: ['IoT'], isolate: true)
+
+      assert_equal 1, status
+      assert_empty writes(requests)
+      assert_includes out, '2 networks are named'
+
+      _, requests, = perform(:vlan_set, routes(NETWORKS => twins), args: ['iot2'], isolate: true)
+      assert_match %r{/iot2\z}, writes(requests).first.path
+    end
+
+    def test_a_name_differing_only_in_case_is_told_apart_by_its_case
+      twins = networks + [{ '_id' => 'low', 'name' => 'iot', 'purpose' => 'corporate', 'vlan' => 31 }]
+      { 'IoT' => 'iot', 'iot' => 'low' }.each do |typed, id|
+        # 'iot' is also the id of the first one: a name comes before an id.
+        _, requests, = perform(:vlan_set, routes(NETWORKS => twins), args: [typed], isolate: true)
+        assert_match %r{/#{id}\z}, writes(requests).first.path
+      end
+
+      out, requests, status = perform(:vlan_set, routes(NETWORKS => twins), args: ['IOT'], isolate: true)
+      assert_equal 1, status
+      assert_empty writes(requests)
+      assert_includes out, '2 networks are named'
+    end
+
+    # One SSID on two bands or two groups of access points is ordinary UniFi
+    # practice, so renaming one cannot be the only way out.
+    def test_two_wlans_of_one_name_are_told_apart_by_id
+      twins = [{ '_id' => 'w1', 'name' => 'Home', 'networkconf_id' => 'lan', 'wlan_band' => '2g' },
+               { '_id' => 'w2', 'name' => 'Home', 'networkconf_id' => 'iot', 'wlan_band' => '5g' }]
+      out, requests, status = perform(:wlan_set, routes(WLANS => twins), args: ['Home'], hidden: true)
+
+      assert_equal 1, status
+      assert_empty writes(requests)
+      ['2 WLANs are named', 'w1', '2.4 GHz', 'w2', '5 GHz', 'IoT'].each { |text| assert_includes out, text }
+      refute_includes out, 'rename'
+
+      _, requests, = perform(:wlan_set, routes(WLANS => twins), args: ['w2'], hidden: true)
+      assert_match %r{/rest/wlanconf/w2\z}, writes(requests).first.path
+    end
+
+    def test_two_zones_of_one_name_are_told_apart_by_id
+      twins = zones + [{ '_id' => 'z-a', 'name' => 'Cams' }, { '_id' => 'z-b', 'name' => 'Cams' }]
+      out, requests, status = perform(:vlan_set, routes(ZONES => twins), args: ['Lab'], zone: 'cams')
+
+      assert_equal 1, status
+      assert_empty writes(requests)
+      ['2 zones', 'z-a', 'z-b'].each { |text| assert_includes out, text }
+
+      _, requests, = perform(:vlan_set, routes(ZONES => twins), args: ['Lab'], zone: 'z-b')
+      assert_equal 'z-b', writes(requests).first.json_body['firewall_zone_id']
+    end
+
+    # A custom zone may be called what a built-in one is known by.
+    def test_a_guest_network_goes_to_the_real_hotspot_zone
+      list = [{ '_id' => 'z-own', 'name' => 'hotspot', 'zone_key' => nil }] + zones
+      _, requests, = perform(:vlan_create, routes(ZONES => list), args: ['Guest'], vlan: 20,
+                                                                  subnet: '192.168.20.1/24', guest: true)
+      assert_equal 'z-hot', writes(requests).first.json_body['firewall_zone_id']
+
+      _, requests, status = perform(:vlan_set, routes(ZONES => list), args: ['Lab'], zone: 'hotspot')
+      assert_equal 1, status
+      assert_empty writes(requests)
+    end
+
+    # --- naming a client ------------------------------------------------------
+
+    def twin_clients
+      [{ '_id' => 't1', 'mac' => 'aa:bb:cc:dd:ee:11', 'name' => 'Laptop', 'last_ip' => '192.168.1.70' },
+       { '_id' => 't2', 'mac' => 'aa:bb:cc:dd:ee:12', 'hostname' => 'laptop', 'last_ip' => '192.168.1.70' }]
+    end
+
+    def test_a_name_or_address_two_clients_share_is_refused_with_their_macs
+      { pin: [[], { vlan: 40 }], reserve: [['192.168.1.99'], {}] }.each do |command, (rest, options)|
+        ['laptop', '192.168.1.70'].each do |pattern|
+          out, requests, status = perform(command, routes(USERS => twin_clients), args: [pattern, *rest], **options)
+
+          assert_equal 1, status
+          assert_empty writes(requests)
+          twin_clients.each { |client| assert_includes out, client['mac'] }
+        end
+      end
+    end
+
+    def test_a_mac_address_settles_which_client_is_meant
+      # A client can carry another's MAC address as its name.
+      known = [{ '_id' => 't0', 'mac' => 'aa:bb:cc:dd:ee:10', 'name' => 'aa:bb:cc:dd:ee:12' }] + twin_clients
+      _, requests, = perform(:pin, routes(USERS => known), args: ['AA:BB:CC:DD:EE:12'], vlan: 40)
+
+      assert_match %r{/t2\z}, writes(requests).first.path
+    end
+
+    # unreserve leaves the address on the record, switched off.
+    def test_a_released_address_does_not_name_a_client
+      known = [{ '_id' => 'old', 'mac' => 'aa:bb:cc:dd:ee:13', 'use_fixedip' => false, 'fixed_ip' => '192.168.1.70' },
+               twin_clients.first]
+      _, requests, = perform(:pin, routes(USERS => known), args: ['192.168.1.70'], vlan: 40)
+
+      assert_match %r{/t1\z}, writes(requests).first.path
     end
 
     def test_pin_needs_exactly_one_target

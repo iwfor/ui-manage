@@ -40,7 +40,7 @@ module UiManage
         end
 
         def finding_lines(finding)
-          head  = ["  #{scrub(finding.message)}"]
+          head  = ["  #{message_of(finding)}"]
           head << "    check:   #{finding.check_id}"
           head << "    subject: #{subject_of(finding)}" unless finding.subject.nil?
           head << "    fix:     #{finding.remediation}" if remediate? && finding.remediation
@@ -51,8 +51,8 @@ module UiManage
         # not establish, not things it found to be fine.
         def not_checked_section
           out = ["Not checked\n" + ('=' * 70)]
-          report.skipped.each { |r| out << "  #{r.check.id}: #{r.reason}" }
-          report.errored.each { |r| out << "  #{r.check.id}: ERRORED — #{r.reason}" }
+          report.skipped.each { |r| out << "  #{r.check.id}: #{reason_of(r)}" }
+          report.errored.each { |r| out << "  #{r.check.id}: ERRORED — #{reason_of(r)}" }
           out.join("\n") + "\n"
         end
 
