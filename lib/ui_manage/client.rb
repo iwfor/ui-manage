@@ -300,13 +300,14 @@ module UiManage
       merged
     end
 
-    # Removes one port's own settings altogether and returns the entry that
-    # was removed, or nil when it had none.
+    # Empties one port's own settings and returns the entry it had, or nil
+    # when it had none. The controller can accept this and change nothing, so
+    # the caller has to read the port again.
     def clear_port_override(device:, port_idx:)
       removed = nil
       write_port_overrides(device) do |overrides, _|
         removed = PortConfig.entry(overrides, port_idx)
-        removed && PortConfig.remove(overrides, port_idx)
+        removed && PortConfig.reset(overrides, port_idx)
       end
       removed
     end

@@ -35,7 +35,22 @@ module UiManage
         'uplink' => { 'uplink_mac' => 'aa:00:00:00:00:01', 'uplink_remote_port' => 4 } }
     end
 
-    def routes(extra = {}) = { NETWORKS => networks, DEVICES => [switch, access_point] }.merge(extra)
+    def routes(extra = {})
+      all = { NETWORKS => networks, DEVICES => [switch, access_point] }.merge(extra)
+      all[DEVICES].is_a?(Array) ? port_writes(all[DEVICES]).merge(all) { |_, live, _| live } : all
+    end
+
+    # What Network 10.6 does with a list of port settings: an empty one is
+    # accepted and ignored; any other replaces the stored list, and an entry
+    # that lacks them gets the default network and forwarding.
+    def port_writes(devices)
+      { DEVICES => ->(_) { devices },
+        'rest/device/' => lambda { |req|
+          list    = req.json_body['port_overrides'].map { |o| { 'forward' => 'all', 'native_networkconf_id' => 'lan' }.merge(o) }
+          devices = devices.map { |d| req.path.end_with?("/#{d['_id']}") ? d.merge('port_overrides' => list) : d } if list.any?
+          []
+        } }
+    end
 
     def assert_refused(fragment, command, args, **options)
       out, requests, status = perform(command, routes, args: args, **options)
@@ -205,7 +220,8 @@ module UiManage
     def test_port_clear_removes_the_entry_and_prints_what_it_held
       out, overrides = sent(:port_clear, ['garage:2'], yes: true)
 
-      assert_equal JSON.generate([OTHER]), JSON.generate(overrides)
+      assert_equal JSON.generate([OTHER, { 'port_idx' => 2 }]), JSON.generate(overrides)
+      assert_includes out, 'Cleared Garage Flex port 2'
       ['network: IoT (VLAN 30)', 'name: Side camera', 'PoE mode: auto', 'tagged VLANs: blocked'].each do |line|
         assert_includes out, line
       end
@@ -230,7 +246,50 @@ module UiManage
       assert_includes out, 'turned off'
 
       _, overrides = sent(:port_clear, ['garage:5'], extra: devices, yes: true, force: true)
-      assert_empty overrides
+      assert_equal [{ 'port_idx' => 5 }], overrides
+    end
+
+    # The controller ignores an empty list, so the last entry cannot just be
+    # left out.
+    def test_port_clear_on_the_only_port_with_settings
+      out, overrides = sent(:port_clear, ['garage:2'], extra: { DEVICES => [switch.merge('port_overrides' => [CAMERA])] }, yes: true)
+
+      assert_equal [{ 'port_idx' => 2 }], overrides
+      assert_includes out, 'Cleared Garage Flex port 2'
+    end
+
+    # What a cleared port is left with is no setting of its own.
+    def test_port_clear_on_a_cleared_port_has_nothing_to_do
+      cleared = { 'port_idx' => 2, 'forward' => 'all', 'native_networkconf_id' => 'lan' }
+      devices = { DEVICES => [switch.merge('port_overrides' => [cleared])] }
+      out, requests, status = perform(:port_clear, routes(devices), args: ['garage:2'], yes: true)
+
+      assert_equal 0, status
+      assert_empty writes(requests)
+      assert_includes out, 'no settings of its own'
+    end
+
+    def test_port_clear_fails_when_the_controller_keeps_the_settings
+      ignoring = routes.merge('rest/device/' => [])
+      out, requests, status = perform(:port_clear, ignoring, args: ['garage:2'], yes: true)
+
+      assert_equal 1, status
+      assert_equal 1, writes(requests).size
+      refute_includes out, 'Cleared'
+      ['still has', 'network: IoT (VLAN 30)', 'name: Side camera'].each { |text| assert_includes out, text }
+    end
+
+    def test_port_clear_says_when_the_result_could_not_be_read
+      [500, []].each do |answer|
+        written = false
+        failing = routes.merge(DEVICES => ->(_) { written ? answer : [switch] },
+                               'rest/device/' => ->(_) { written = true; [] })
+        out, _, status = perform(:port_clear, failing, args: ['garage:2'], yes: true)
+
+        assert_equal 1, status
+        refute_includes out, 'Cleared'
+        assert_includes out, 'could not be checked'
+      end
     end
 
     def test_two_devices_of_one_name_are_told_apart_by_id
@@ -256,7 +315,8 @@ module UiManage
         assert_includes out, reason
 
         _, overrides = sent(:port_clear, [port], extra: devices, yes: true, force: true)
-        assert_equal 1, overrides.size
+        assert_includes overrides, { 'port_idx' => port[/\d+/].to_i }
+        assert_equal 2, overrides.size
       end
 
       $stdin.stub(:tty?, false) { assert_refused('--yes', :port_clear, ['garage:2']) }

@@ -526,14 +526,14 @@ module UiManage
       assert_empty writes(transport.requests)
     end
 
-    def test_clearing_a_port_removes_its_entry_and_keeps_the_rest_whole
+    def test_clearing_a_port_empties_its_entry_and_keeps_the_rest_whole
       kept      = { 'port_idx' => 1, 'stp_port_mode' => false, 'dot1x_ctrl' => 'auto',
                     'stormctrl_bcast_rate' => 100, 'x' => { 'nested' => [1, nil] } }
       gone      = { 'port_idx' => 2, 'name' => 'Cam' }
       transport = device_transport('_id' => 'dev1', 'port_overrides' => [kept, gone])
 
       assert_equal gone, build_client(transport).clear_port_override(device: { '_id' => 'dev1' }, port_idx: 2)
-      assert_equal JSON.generate([kept]), JSON.generate(sent_overrides(transport))
+      assert_equal JSON.generate([kept, { 'port_idx' => 2 }]), JSON.generate(sent_overrides(transport))
     end
 
     def test_clearing_a_port_with_no_entry_writes_nothing

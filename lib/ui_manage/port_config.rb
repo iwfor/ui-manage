@@ -29,7 +29,21 @@ module UiManage
       overrides.map { |o| o['port_idx'] == port_idx ? o.merge(attrs) : o }
     end
 
-    def remove(overrides, port_idx) = overrides.reject { |o| o['port_idx'] == port_idx }
+    # The list with the port's entry emptied, which puts the port back to the
+    # defaults. The entry stays because the controller ignores an empty list,
+    # so the last one could never be cleared by leaving it out.
+    def reset(overrides, port_idx)
+      overrides.map { |o| o['port_idx'] == port_idx ? { 'port_idx' => port_idx } : o }
+    end
+
+    # What an entry sets that a cleared port does not have. The controller
+    # gives an emptied entry the default network and forwarding.
+    def own_settings(entry, default)
+      (entry || {}).reject do |key, value|
+        key == 'port_idx' || value.nil? || value == '' || (key == 'forward' && value == 'all') ||
+          (key == 'native_networkconf_id' && !default.nil? && value == default['_id'])
+      end
+    end
 
     # --- settings -----------------------------------------------------------------
 

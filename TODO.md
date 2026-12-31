@@ -572,9 +572,14 @@ false, so `network_name` is all that tells.
 - [x] `DELETE /firewall-policies/{id}`
 - [x] `POST /firewall-policies` without an `index`: the first policy of a zone
       pair gets 10000
+- [x] `port-set`, with `--tagged none` and `--tagged all`, on empty ports
+- [x] `PUT /rest/device/{id}` with an empty `port_overrides` list is accepted
+      and ignored. An entry with only `port_idx` puts the port back to the
+      defaults; the controller then stores the default network and
+      `forward: all` in it. `port-clear` sends that and reads the port again
 
 **Not verified live:**
-- [ ] `port-set` and `port-clear`
+- [ ] `port-set` and `port-clear` with `--force`
 - [ ] `zone-set` on a zone that has networks: that they stay in it
 - [ ] That a policy `PUT` replaces the whole object
 - [ ] That a second new policy goes last among the custom ones for its zones
@@ -585,8 +590,9 @@ false, so `network_name` is all that tells.
       `match_opposite_networks`, `ip_group_id`, `port_group_id`; and a POST
       body carrying `predefined: false`
 - [ ] Several addresses in `ips`, CIDR ranges, and port lists in `port`
-- [ ] That removing a port's entry returns every setting to its default, and
-      that `forward: disabled` is how a port is turned off
+- [ ] That an emptied entry also resets settings other than the name, network,
+      and tagged VLANs, and that `forward: disabled` is how a port is turned
+      off
 - [ ] That a port profile (`portconf_id`) wins over the port's own network,
       and that a profile names its networks with the same keys as a port
 - [ ] Whether a gateway LAN port still reports `network_name` "lan" after its

@@ -1311,8 +1311,9 @@ module UiManage
     map 'port-clear' => :port_clear
     long_desc <<~DESC
       Removes everything set on one port — network, name, PoE mode, and any
-      other setting — so it goes back to the defaults, and prints what was
-      removed. Other ports are left alone.
+      other setting — so it goes back to the defaults, checks that the
+      controller did it, and prints what was removed. Other ports are left
+      alone.
 
       Refuses an uplink port, a gateway's internet port (or one it does not
       say is a LAN port), a port with another UniFi device on it, and a port

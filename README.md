@@ -197,7 +197,8 @@ port with one ordinary device on it; `--tagged all` lets them through. Without
 `--tagged` the port keeps what it has, and the command says what that is.
 
 `port-clear` removes everything set on that one port — network, name, PoE
-mode, and any other setting — and prints what it removed.
+mode, and any other setting — checks that the controller did it, and prints
+what it removed.
 
 Both refuse an uplink port, a gateway's internet port, and a port with another
 UniFi device on it, because a mistake there cuts off everything behind it. A

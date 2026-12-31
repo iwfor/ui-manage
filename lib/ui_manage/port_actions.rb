@@ -49,25 +49,49 @@ module UiManage
 
     def clear_port(spec)
       with_port(spec) do |c, dev, port|
-        label = port_label(dev, port)
-        entry = PortConfig.entry(dev['port_overrides'], port['port_idx'])
-        next say("#{label} has no settings of its own.") if entry.nil?
+        label   = port_label(dev, port)
+        entry   = PortConfig.entry(dev['port_overrides'], port['port_idx'])
+        nets    = c.networks
+        default = NetworkConfig.default_network(nets)
+        next say("#{label} has no settings of its own.") if PortConfig.own_settings(entry, default).empty?
 
         refuse_uplink(c, dev, port)
         refuse_turned_off(dev, port, entry)
-        names = network_names_by_id(c.networks)
+        names = network_names_by_id(nets)
         next unless confirmed?("clear #{label}", "Clear these settings from #{label}?\n" \
                                                  "#{override_lines(entry, names).join("\n")}\n")
 
         removed = c.clear_port_override(device: dev, port_idx: port['port_idx'])
         next say("#{label} has no settings of its own.") if removed.nil?
 
+        check_cleared(c, dev, port, removed, default, names)
         say "Cleared #{label}, which goes back to the defaults. Removed:"
         override_lines(removed, names).each { |line| say line }
       end
     end
 
     private
+
+    # Stops unless the controller, read again, no longer has what was removed.
+    def check_cleared(client, dev, port, removed, default, names)
+      label = port_label(dev, port)
+      fresh = reread_device(client, dev)
+      abort "#{label}: the change was sent, but could not be checked. Look at `ui-manage ports`." if fresh.nil?
+
+      entry = PortConfig.entry(fresh['port_overrides'], port['port_idx'])
+      kept  = PortConfig.own_settings(entry, default).select { |key, value| removed[key] == value }
+      return if kept.empty?
+
+      abort "#{label} was not cleared. The controller accepted the change, but the port still has:\n" \
+            "#{override_lines(kept, names).join("\n")}"
+    end
+
+    # The write dropped the cache, so this is what the controller has now.
+    def reread_device(client, dev)
+      client.devices.find { |d| d['_id'] == dev['_id'] }
+    rescue Client::ApiError, Client::AuthError
+      nil
+    end
 
     # Yields the client, the device, and the port's `port_table` row.
     def with_port(spec)
