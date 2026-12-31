@@ -444,18 +444,25 @@ the raw value internally — redaction happens where output is rendered.
 `--anon`/`--anonymous` additionally replaces identifying values with
 realistic-looking placeholders: IP addresses (from the RFC 5737 and
 RFC 3849 documentation ranges), MAC addresses (from a locally-administered
-prefix never assigned to real hardware), serial numbers, SSIDs, device and client
-names, and administrator names and email addresses.
+prefix never assigned to real hardware), serial numbers, ids, SSIDs, device,
+client, network, and port names, and administrator names and email addresses.
+Vendor names (`oui`) and models stay.
+
+To do that, a command with `--anon` first reads the names in use on the site,
+which takes a few more requests. If they cannot all be read, free text such as
+log messages is shown as "(hidden: names could not be read)".
 
 The same real value always maps to the same placeholder within one run, so
 entries stay cross-referenceable across sections — and a name replaced in
 one column is replaced everywhere it appears in free text, including inside
-audit findings. The names that `firewall` looks up (every client, network, and
-zone) are replaced in its own output only. If they cannot be read,
-`firewall --anon` shows no policies rather than let a name through.
+audit findings. In `--json` a name is replaced only in fields that hold names or
+text, so a client called "tcp" does not change what a protocol field says. If
+the names cannot be read, `firewall --anon` shows no policies at all.
 
-Between the two, `--json --anon` is a safe way to capture real controller
-output for a bug report, or as a fixture to develop a check against.
+Between the two, `--json --anon` is meant for capturing real controller output
+for a bug report, or as a fixture to develop a check against. Look it over
+before you share it: a name written only inside a sentence, and in no list on
+the controller, cannot be recognised.
 
 ## Audit policy
 

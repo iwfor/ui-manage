@@ -26,7 +26,15 @@ module UiManage
       @aliases    = {}
       @in_text    = {}
       @other_ips  = {}
+      @unread     = false
     end
+
+    # What free text becomes when the names in it could not be looked up.
+    HIDDEN = '(hidden: names could not be read)'.freeze
+
+    # Called when a list of names could not be read. A name nobody knows of
+    # could be anywhere in free text, so from here on none is shown.
+    def names_unread! = @unread = true
 
     # One for a single section of a report. It gives every value the same
     # placeholder as the others do, but the names it learns are replaced in
@@ -80,21 +88,31 @@ module UiManage
     # subject, which may be any of the above.
     def label(value) = named(value) { |n| "Name-#{n}" }
 
+    # "Port 3" is what every switch calls it. Any other name was chosen.
+    STOCK_PORT = /\A(?:Port|SFP\+?|WAN|LAN)\s*\d*\z/i
+
+    def port_name(value) = value.to_s.match?(STOCK_PORT) ? value : label(value)
+
     # Scans free-form text for embedded IPs (with optional /cidr) and MACs and
     # replaces just those substrings, leaving the rest of the text intact.
     def scrub(text)
       return text unless @enabled
       return text if text.nil? || text.to_s.empty?
+      return HIDDEN if @unread && text.to_s.match?(/[g-z]/i)
 
       scrub_addresses(replace_names(text.to_s))
     end
+
+    # An id the controller gave something: a UUID, or 24 or 32 hex digits.
+    ID_RE = /(?<![\w-])(?:\h{8}(?:-\h{4}){3}-\h{12}|\h{32}|\h{24})(?![\w-])/
 
     # The same for a field that holds no free text. A client named "tcp" must
     # not change what a record says its protocol is.
     def scrub_addresses(text)
       return text unless @enabled
 
-      s = text.gsub(IPV6_CANDIDATE) { |m| scrub_ipv6(m) }
+      s = text.gsub(ID_RE) { |m| device_id(m) }
+      s = s.gsub(IPV6_CANDIDATE) { |m| scrub_ipv6(m) }
       s = s.gsub(MAC_RE) { |m| mac(m) }
       s.gsub(IP_RE) do |m|
         next m if IP_WILDCARDS.include?(m)
@@ -131,14 +149,56 @@ module UiManage
       value.to_s.split('-').map { |part| address_part(part.strip) }.join('-')
     end
 
-    # Recursively scrubs IPs/MACs out of an arbitrary JSON-shaped structure
-    # (Hash/Array/String), leaving other value types untouched.
-    def deep_scrub(obj)
+    # Fields that always hold a name, known or not, and the kind it is.
+    NAME_FIELDS = {
+      'essid' => :ssid, 'ssid' => :ssid, 'email' => :email, 'ubic_name' => :email,
+      'username' => :person, 'full_name' => :person, 'first_name' => :person, 'last_name' => :person, 'login' => :person,
+      'hostname' => :device_name, 'display_name' => :device_name, 'device_name' => :device_name, 'gw_name' => :device_name,
+      'uplink_device_name' => :device_name, 'last_uplink_name' => :device_name,
+      'host_name' => :label, 'device_domain' => :label, 'direct_connect_domain' => :label, 'directConnectDomain' => :label,
+      'public_key' => :label, 'wireguard_public_key' => :label,
+      'serial' => :serial, 'hash_id' => :device_id, 'anon_id' => :device_id
+    }.freeze
+
+    # What the login page of a guest network says, which names its owner.
+    PORTAL_TEXT = /\Aportal_customized_(?:title|\w*text)\z/
+
+    # Fields that may hold a name, alone or in a sentence. Only here is a
+    # known name replaced: a client called "tcp" says nothing about a protocol.
+    TEXT_FIELDS = /name|title|text|message|\Amsg|description|note\z|display_property|
+                   \A(?:id|device|clients?|networks?|from|to|rules|active|destination|subject)\z/x
+
+    # Replaces what identifies the site throughout a JSON-shaped structure.
+    # +key+ is the field +obj+ is the value of.
+    def deep_scrub(obj, key = nil)
+      return obj unless @enabled
+
+      learn(obj)
+      scrub_field(obj, key)
+    end
+
+    # What the log entries' parameters name.
+    LOG_PARAMETERS = /CLIENT|DEVICE|WLAN|NETWORK|ADMIN|USER|INITIATOR|CONSOLE|GATEWAY|SWITCH|OBJECT|AP\b/
+
+    # How the parameters of a log entry are called. A channel or a signal
+    # strength there has the id of a client too, so an id does not make a name.
+    LOG_PARAMETER = /\A[A-Z][A-Z0-9_]+\z/
+
+    # The name of a network interface, which is not the name of a device.
+    INTERFACE = /\A(?:(?:eth|br|wifi|ath|ra|rai|wan|lan|switch|ppp|tun|wg|vlan|sfp)[\w.+-]*|sfp\+ ?\d+)\z/i
+
+    # Registers the names in +obj+ that the lists of clients and devices do
+    # not have, such as a client that a log entry mentions but has since gone.
+    def learn(obj, key = nil)
+      return unless @enabled
+
       case obj
-      when Hash   then obj.each_with_object({}) { |(k, v), h| h[k] = deep_scrub(v) }
-      when Array  then obj.map { |v| deep_scrub(v) }
-      when String then scrub(obj)
-      else obj
+      when Array then obj.each { |v| learn(v, key) }
+      when Hash
+        learn_name(obj, key)
+        obj.each do |k, v|
+          v.is_a?(String) ? (send(NAME_FIELDS[k], v) if NAME_FIELDS.key?(k)) : learn(v, k)
+        end
       end
     end
 
@@ -163,6 +223,32 @@ module UiManage
     end
 
     private
+
+    def scrub_field(obj, key)
+      case obj
+      when Hash   then obj.to_h { |k, v| [k, scrub_field(v, k)] }
+      when Array  then obj.map { |v| scrub_field(v, key) }
+      when String then scrub_string(obj, key.to_s)
+      else obj
+      end
+    end
+
+    def scrub_string(value, key)
+      return value if value.empty?
+      return send(NAME_FIELDS[key], value) if NAME_FIELDS.key?(key)
+      return label(value) if key.match?(PORTAL_TEXT)
+
+      key.match?(TEXT_FIELDS) ? scrub(value) : scrub_addresses(value)
+    end
+
+    def learn_name(record, key)
+      name = record['name']
+      return if !name.is_a?(String) || name.match?(INTERFACE)
+      return port_name(name) if record.key?('port_idx')
+
+      is_name = key.to_s.match?(LOG_PARAMETER) ? key.match?(LOG_PARAMETERS) : record.key?('mac') || record['id'].to_s.match?(/\A#{MAC_RE}\z/)
+      device_name(name) if is_name
+    end
 
     # Replaces the address in a run of text without spaces, which can have a
     # label before it ("dst:fd00::1") and punctuation after it.
@@ -212,17 +298,24 @@ module UiManage
       return value unless @enabled
       return value if value.nil? || value.to_s.empty?
 
+      @names_re = nil unless @in_text.key?(value.to_s)
       @in_text[value.to_s] = true
       @aliases[value.to_s] ||= yield(@aliases.size + 1)
     end
 
     # Longest first, so a name containing a shorter one is replaced whole
-    # rather than having its substring swapped out from under it.
+    # rather than having its substring swapped out from under it. One pass, so
+    # a placeholder is never taken for a name.
     def replace_names(text)
       return text if @in_text.empty?
 
-      @in_text.keys.sort_by { |original| -original.length }
-              .reduce(text) { |acc, original| acc.gsub(original, @aliases[original]) }
+      @names_re ||= Regexp.union(@in_text.keys.sort_by { |original| -original.length }.map { |original| name_re(original) })
+      text.gsub(@names_re) { |original| @aliases[original] }
+    end
+
+    # A very short name is replaced only as a word: "Mac" is not in "Machine".
+    def name_re(name)
+      name.length > 3 ? name : /(?<![[:alnum:]])#{Regexp.escape(name)}(?![[:alnum:]])/
     end
 
     # Returns the stable placeholder for value, generating one from the cache

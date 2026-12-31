@@ -381,7 +381,8 @@ module UiManage
                                         category: category, settings: settings)
       abort 'No checks match those filters. Run `ui-manage audit --list-checks` to see the ids.' if checks.empty?
 
-      report   = run_audit(checks, settings)
+      client, anon = view_context.values_at(:client, :anon)
+      report   = run_audit(checks, settings, client: client)
       resolved = []
 
       if (path = options[:baseline])
@@ -399,7 +400,7 @@ module UiManage
         show_passing: options[:all],
         summary_only: options[:summary],
         remediate:    options[:remediate],
-        anon:         Anonymizer.new(options[:anon]),
+        anon:         anon,
         colour:       format == 'table' && options[:output].nil? && $stdout.tty?,
         resolved:     resolved
       ))
@@ -428,7 +429,7 @@ module UiManage
     option :insecure_only, type: :boolean, default: false, desc: 'Only show SSIDs with a weak or broken configuration'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def wlans
-      show_wlans(anon: Anonymizer.new(options[:anon]))
+      show_wlans(**view_context)
     end
 
     desc 'wifi-experience', 'Show per-client wireless signal quality'
@@ -445,7 +446,7 @@ module UiManage
     option :signal_below, type: :numeric, desc: 'Only show clients whose signal is below this many dBm (e.g. -70)'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def wifi_experience
-      show_wifi_experience(anon: Anonymizer.new(options[:anon]))
+      show_wifi_experience(**view_context)
     end
 
     desc 'rogue-aps', 'Show neighbouring access points this site does not manage'
@@ -464,7 +465,7 @@ module UiManage
     option :min_signal, type: :numeric, desc: 'Only show APs at or above this signal strength in dBm (e.g. -70)'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def rogue_aps
-      show_rogue_aps(anon: Anonymizer.new(options[:anon]))
+      show_rogue_aps(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -481,7 +482,7 @@ module UiManage
     option :all,  aliases: '-a', type: :boolean, default: false, desc: 'Include WAN networks'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def vlans
-      show_vlans(anon: Anonymizer.new(options[:anon]))
+      show_vlans(**view_context)
     end
 
     desc 'vpn', 'Show VPN servers and site-to-site tunnels'
@@ -496,14 +497,14 @@ module UiManage
     output_options anon: 'Replace subnets and identifiers with friendly placeholders'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def vpn
-      show_vpn(anon: Anonymizer.new(options[:anon]))
+      show_vpn(**view_context)
     end
 
     desc 'routes', 'Show static routes and dynamic DNS entries'
     output_options anon: 'Replace networks, hostnames, and identifiers with friendly placeholders'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def routes
-      show_routes(anon: Anonymizer.new(options[:anon]))
+      show_routes(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -515,7 +516,7 @@ module UiManage
     option :outdated, aliases: '-o', type: :boolean, default: false, desc: 'Only show devices with an update available'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def firmware
-      show_firmware(anon: Anonymizer.new(options[:anon]))
+      show_firmware(**view_context)
     end
 
     desc 'port-errors', 'Show switch ports reporting errors, drops, or a duplex fault'
@@ -533,7 +534,7 @@ module UiManage
     option :all,  aliases: '-a', type: :boolean, default: false, desc: 'Show every port, not just those reporting a fault'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def port_errors
-      show_port_errors(anon: Anonymizer.new(options[:anon]))
+      show_port_errors(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -544,7 +545,7 @@ module UiManage
     output_options anon: 'Replace IP addresses with friendly placeholders'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def health
-      show_health(anon: Anonymizer.new(options[:anon]))
+      show_health(**view_context)
     end
 
     desc 'settings', 'Show site settings'
@@ -561,7 +562,7 @@ module UiManage
     option :section, aliases: '-S', type: :string, desc: 'Only show sections whose key contains this text'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def settings
-      show_settings(anon: Anonymizer.new(options[:anon]))
+      show_settings(**view_context)
     end
 
     desc 'admins', 'Show site administrators'
@@ -578,7 +579,7 @@ module UiManage
     output_options anon: 'Replace administrator names and email addresses with friendly placeholders'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def admins
-      show_admins(anon: Anonymizer.new(options[:anon]))
+      show_admins(**view_context)
     end
 
     desc 'alarms', 'Show outstanding controller alarms'
@@ -595,7 +596,7 @@ module UiManage
     option :archived, type: :boolean, default: false, desc: 'Include alarms that have been archived'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def alarms
-      show_alarms(anon: Anonymizer.new(options[:anon]))
+      show_alarms(**view_context)
     end
 
     desc 'events', 'Show recent controller events'
@@ -609,7 +610,7 @@ module UiManage
     option :type, aliases: '-t', type: :string, desc: 'Only show events whose key or message contains this text'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def events
-      show_events(anon: Anonymizer.new(options[:anon]))
+      show_events(**view_context)
     end
 
     desc 'threats', 'Show IDS/IPS detections'
@@ -628,7 +629,7 @@ module UiManage
     option :severity, type: :string, desc: 'Only show detections at or above this severity (low, medium, high)'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def threats
-      show_threats(anon: Anonymizer.new(options[:anon]))
+      show_threats(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -685,11 +686,11 @@ module UiManage
 
     desc 'port-forwards', 'Show port forwarding rules'
     map 'port-forwards' => :port_forwards
-    output_options
+    output_options anon: 'Replace names, addresses, and identifiers with friendly placeholders'
     option :enabled, aliases: '-e', type: :boolean, desc: 'Show only enabled rules'
     option :sort,    aliases: '-s', type: :string,  desc: 'Sort by column name (or a unique fragment of one)'
     def port_forwards
-      show_port_forwards
+      show_port_forwards(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -697,12 +698,12 @@ module UiManage
     # -------------------------------------------------------------------------
 
     desc 'dhcp', 'Show DHCP network configuration, leases, and reservations'
-    output_options
+    output_options anon: 'Replace names, addresses, and identifiers with friendly placeholders'
     option :all,    aliases: '-a', type: :boolean, desc: 'Show all networks (not just DHCP)', default: false
     option :leases, aliases: '-l', type: :boolean, desc: 'Show DHCP leases and static reservations instead of network config', default: false
     option :sort,   aliases: '-s', type: :string,  desc: 'Sort by column name (or a unique fragment of one)'
     def dhcp
-      show_dhcp
+      show_dhcp(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -725,7 +726,7 @@ module UiManage
 
         ui-manage power --off "Pro Max:12"
     DESC
-    output_options
+    output_options anon: 'Replace names, addresses, and identifiers with friendly placeholders'
     option :active, aliases: '-a', type: :boolean, desc: 'Show only active PoE ports', default: false
     option :on,     type: :string, desc: 'Turn PoE on for "DEVICE:PORT"'
     option :off,    type: :string, desc: 'Turn PoE off for "DEVICE:PORT"'
@@ -736,7 +737,7 @@ module UiManage
       if options[:on] || options[:off]
         toggle_port_power(options[:on] || options[:off], enabled: !!options[:on])
       else
-        show_power
+        show_power(**view_context)
       end
     end
 
@@ -758,7 +759,7 @@ module UiManage
     option :up,   aliases: '-u', type: :boolean, desc: 'Show only ports that are up', default: false
     option :sort, aliases: '-s', type: :string,  desc: 'Sort by column name (or a unique fragment of one)'
     def ports
-      show_ports(anon: Anonymizer.new(options[:anon]))
+      show_ports(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -766,10 +767,10 @@ module UiManage
     # -------------------------------------------------------------------------
 
     desc 'storage', 'Show storage information'
-    output_options
+    output_options anon: 'Replace names, addresses, and identifiers with friendly placeholders'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def storage
-      show_storage
+      show_storage(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -777,9 +778,9 @@ module UiManage
     # -------------------------------------------------------------------------
 
     desc 'memory', 'Show memory usage'
-    output_options
+    output_options anon: 'Replace names, addresses, and identifiers with friendly placeholders'
     def memory
-      show_memory
+      show_memory(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -787,9 +788,9 @@ module UiManage
     # -------------------------------------------------------------------------
 
     desc 'cpu', 'Show CPU usage and load'
-    output_options
+    output_options anon: 'Replace names, addresses, and identifiers with friendly placeholders'
     def cpu
-      show_cpu
+      show_cpu(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -812,7 +813,7 @@ module UiManage
     DESC
     output_options anon: 'Replace serial number, MAC address, device ID, and IP address with friendly placeholders'
     def identity
-      show_identity(anon: Anonymizer.new(options[:anon]))
+      show_identity(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -831,7 +832,7 @@ module UiManage
     DESC
     output_options anon: 'Replace IP addresses and MAC address with friendly placeholders'
     def gateway
-      show_gateway(anon: Anonymizer.new(options[:anon]))
+      show_gateway(**view_context)
     end
 
     # -------------------------------------------------------------------------
@@ -879,7 +880,7 @@ module UiManage
     def clients(pattern = nil)
       raise Thor::Error, "ERROR: '--wired' and '--wireless' can't be used together." if options[:wired] && options[:wireless]
 
-      show_clients(anon: Anonymizer.new(options[:anon]), pattern: pattern)
+      show_clients(**view_context, pattern: pattern)
     end
 
     # -------------------------------------------------------------------------
@@ -988,7 +989,7 @@ module UiManage
     output_options anon: 'Replace client names, MAC addresses, and IP addresses with friendly placeholders'
     option :sort, aliases: '-s', type: :string, desc: 'Sort by column name (or a unique fragment of one)'
     def pins
-      show_pins(anon: Anonymizer.new(options[:anon]))
+      show_pins(**view_context)
     end
 
     desc 'pin CLIENT', 'Pin a client to a network (VLAN)'
@@ -1364,8 +1365,7 @@ module UiManage
     DESC
     output_options anon: 'Replace MAC addresses, IP addresses, serial number, and device ID with friendly placeholders'
     def report
-      anon   = Anonymizer.new(options[:anon])
-      client = resolve_client
+      client, anon = view_context.values_at(:client, :anon)
 
       if options[:json]
         sections = REPORT_SECTIONS.to_h do |_, key, view|
@@ -1416,6 +1416,13 @@ module UiManage
     # -------------------------------------------------------------------------
 
     private
+
+    # The client and the anonymizer a view works with. With --anon the names
+    # in use on the site are read first, so that each can be replaced.
+    def view_context
+      client = resolve_client
+      { client: client, anon: with_client(client) { |c| SiteNames.teach(Anonymizer.new(options[:anon]), c) } }
+    end
 
     # Resolves an --api-key value: "-" reads the key from a hidden prompt (or
     # stdin when piped) so it never appears in shell history or `ps` output.
@@ -1707,7 +1714,7 @@ module UiManage
 
       rows = rules.map do |r|
         [
-          r['name'],
+          anon.label(r['name']),
           Formatter.enabled_badge(r['enabled']),
           r['proto'] || 'tcp/udp',
           anon.scrub(r['src']),
@@ -1741,7 +1748,7 @@ module UiManage
 
       rows = nets.map do |n|
         [
-          n['name'],
+          anon.label(n['name']),
           anon.scrub(n['ip_subnet'] || n['subnet']),
           anon.scrub(n['dhcpd_start']),
           anon.scrub(n['dhcpd_stop']),
@@ -1780,7 +1787,7 @@ module UiManage
 
       rows = clients.map do |c|
         [
-          c['name'] || c['hostname'] || '—',
+          anon.device_name(c['name'] || c['hostname']) || '—',
           anon.mac(c['mac']),
           anon.ip(c[ip_key]),
           c['oui'] || '—',
@@ -1797,7 +1804,7 @@ module UiManage
 
       rows = []
       devs.each do |dev|
-        dev_name = dev['name'] || dev['model'] || anon.mac(dev['mac'])
+        dev_name = anon.device_name(dev['name']) || dev['model'] || anon.mac(dev['mac'])
         ports = dev['port_table'] || []
         ports.each do |port|
           next unless port['poe_caps'] && port['poe_caps'].to_i > 0
@@ -1805,8 +1812,8 @@ module UiManage
 
           rows << [
             dev_name,
-            port['port_idx'] || port['name'],
-            port['name'],
+            port['port_idx'] || anon.port_name(port['name']),
+            anon.port_name(port['name']),
             port['poe_mode'] || 'off',
             port['poe_good'] ? 'OK' : (port['poe_mode'] == 'off' ? '-' : 'FAULT'),
             port['poe_power']  ? "#{port['poe_power']}W"   : '-',
@@ -1836,12 +1843,12 @@ module UiManage
       return Formatter.json(anon.deep_scrub(devs)) if options[:json]
 
       nets, unnamed = port_networks(client)
-      network_names = nets&.to_h { |n| [n['_id'], n['name']] }
-      default_name  = nets && NetworkConfig.default_network(nets)&.fetch('name')
+      network_names = nets&.to_h { |n| [n['_id'], anon.label(n['name'])] }
+      default_name  = nets && anon.label(NetworkConfig.default_network(nets)&.fetch('name'))
 
       rows = []
       devs.each do |dev|
-        dev_name   = dev['name'] || dev['model'] || anon.mac(dev['mac'])
+        dev_name   = anon.device_name(dev['name']) || dev['model'] || anon.mac(dev['mac'])
         port_table = dev['port_table'] || []
 
         port_table.each do |port|
@@ -1850,7 +1857,7 @@ module UiManage
           connected = clients.select do |cl|
             cl['sw_mac'] == dev['mac'] && cl['sw_port'] == port['port_idx']
           end
-          connected_names = connected.map { |cl| cl['name'] || cl['hostname'] || anon.mac(cl['mac']) }
+          connected_names = connected.map { |cl| anon.device_name(cl['name'] || cl['hostname']) || anon.mac(cl['mac']) }
 
           # The switch's own MAC table (mac_table_count) is often more complete
           # than the controller's per-client port resolution — e.g. devices behind
@@ -1879,7 +1886,7 @@ module UiManage
           rows << [
             dev_name,
             port['port_idx'],
-            port['name'],
+            anon.port_name(port['name']),
             port['up'] ? 'up' : 'down',
             port_network_label(dev, port, network_names, default_name),
             format_speed(port['speed']),
@@ -1955,7 +1962,7 @@ module UiManage
       return Formatter.json(anon.deep_scrub(gw)) if options[:json]
 
       stats = gw&.dig('sys_stats') || {}
-      name  = gw&.dig('name') || gw&.dig('model') || 'Gateway'
+      name  = anon.device_name(gw&.dig('name')) || gw&.dig('model') || 'Gateway'
 
       total  = stats['mem_total'].to_i
       used   = stats['mem_used'].to_i
@@ -1990,7 +1997,7 @@ module UiManage
       return Formatter.json(anon.deep_scrub(gw)) if options[:json]
 
       stats = gw&.dig('sys_stats') || {}
-      name  = gw&.dig('name') || gw&.dig('model') || 'Gateway'
+      name  = anon.device_name(gw&.dig('name')) || gw&.dig('model') || 'Gateway'
 
       l1  = stats['loadavg_1']
       l5  = stats['loadavg_5']
@@ -2025,10 +2032,9 @@ module UiManage
 
       if options[:json]
         data = anon.deep_scrub(gw)
+        # These two are replaced whatever they look like.
         if anon.enabled? && data
-          data['serial']    = anon.serial(gw['serial'])    if data.key?('serial')
-          data['_id']       = anon.device_id(gw['_id'])     if data.key?('_id')
-          data['device_id'] = anon.device_id(gw['device_id']) if data.key?('device_id')
+          %w[_id device_id].each { |key| data[key] = anon.device_id(gw[key]) if data.key?(key) }
         end
         return Formatter.json(data)
       end
@@ -2038,11 +2044,11 @@ module UiManage
         return
       end
 
-      name = gw['name'] || gw['model'] || 'Gateway'
+      name = anon.device_name(gw['name']) || gw['model'] || 'Gateway'
 
       Formatter.section("Identity — #{name}")
       Formatter.kv([
-        ['Name',          gw['name'] || 'N/A'],
+        ['Name',          anon.device_name(gw['name']) || 'N/A'],
         ['Model',         gw['model'] || 'N/A'],
         ['Type',          gw['type'] || 'N/A'],
         ['Serial',        anon.serial(gw['serial']) || 'N/A'],
@@ -2068,12 +2074,12 @@ module UiManage
       wans = [['WAN1', gw['wan1']], ['WAN2', gw['wan2']]].select { |_, wan| wan && !wan.empty? }
 
       if wans.empty?
-        say "No WAN/internet information available for #{gw['name'] || gw['model'] || 'Gateway'}."
+        say "No WAN/internet information available for #{anon.device_name(gw['name']) || gw['model'] || 'Gateway'}."
         return
       end
 
       wans.each do |label, wan|
-        wan_label = wan['name'] || label
+        wan_label = anon.scrub(wan['name']) || label
         dns       = wan['dns'] ? Array(wan['dns']).map { |d| anon.ip(d) }.join(', ') : 'N/A'
 
         Formatter.section("Gateway — #{wan_label}")
@@ -2116,7 +2122,7 @@ module UiManage
         return
       end
 
-      dev_by_mac = devs.each_with_object({}) { |d, h| h[d['mac']] = d['name'] || d['model'] }
+      dev_by_mac = devs.each_with_object({}) { |d, h| h[d['mac']] = anon.device_name(d['name']) || d['model'] }
       vlan_by_id = with_client(client) { |c| c.networks }.to_h { |n| [n['_id'], n['vlan'] || 'untagged'] }
 
       sorted = if options[:ip]
@@ -2133,7 +2139,7 @@ module UiManage
             c['sw_port'] ? "#{sw} port #{c['sw_port']}" : sw
           else
             ap = dev_by_mac[c['ap_mac']] || anon.mac(c['ap_mac']) || '—'
-            c['essid'] ? "#{ap} (#{c['essid']})" : ap
+            c['essid'] ? "#{ap} (#{anon.ssid(c['essid'])})" : ap
           end
 
         [

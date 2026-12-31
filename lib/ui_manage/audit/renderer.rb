@@ -40,7 +40,7 @@ module UiManage
 
       private
 
-      attr_reader :anon, :resolved
+      attr_reader :anon
 
       def findings
         @findings ||= begin
@@ -85,12 +85,23 @@ module UiManage
 
       def reason_of(result) = anon.reason(result.reason)
 
-      # The evidence with the finding's own names replaced.
-      def evidence_of(finding, value = finding.evidence)
+      # The evidence with the finding's own names replaced, and whatever else
+      # in it identifies the site.
+      def evidence_of(finding) = anon.section.deep_scrub(without_names(finding.evidence, finding.names))
+
+      def without_names(value, names)
         case value
-        when Hash  then value.transform_values { |v| evidence_of(finding, v) }
-        when Array then value.map { |v| evidence_of(finding, v) }
-        else finding.names.include?(value) ? anon.section.label(value) : value
+        when Hash  then value.transform_values { |v| without_names(v, names) }
+        when Array then value.map { |v| without_names(v, names) }
+        else names.include?(value) ? anon.section.label(value) : value
+        end
+      end
+
+      # Keys of findings that are gone: a check, and mostly what it was about.
+      def resolved
+        @resolved.map do |key|
+          check, colon, subject = key.partition(':')
+          "#{check}#{colon}#{anon.label(subject)}"
         end
       end
 

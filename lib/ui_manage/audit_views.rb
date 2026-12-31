@@ -42,7 +42,7 @@ module UiManage
           w['is_guest'] ? 'yes' : 'no',
           w['hide_ssid'] ? 'yes' : 'no',
           wlan_band_label(w),
-          nets[w['networkconf_id']] || '-',
+          anon.scrub(nets[w['networkconf_id']]) || '-',
           passphrase_label(w, anon)
         ]
       end
@@ -95,7 +95,7 @@ module UiManage
         key = section_hash['key']
         section_hash.reject { |k, _| %w[key _id site_id].include?(k) }
                     .sort_by { |k, _| k }
-                    .map { |field, value| [key, field, anon.scrub(compact_value(value))] }
+                    .map { |field, value| [key, field, compact_value(anon.deep_scrub(value, field))] }
       end
 
       Formatter.table(
@@ -227,13 +227,14 @@ module UiManage
     # table renders all three. Reading the fields lives in SystemLog, which
     # also knows the legacy shapes an older controller still returns.
     def log_table(entries, anon, title:)
+      anon.learn(entries)
       rows = entries.map do |e|
         [
           format_event_time(e),
           SystemLog.severity(e) || '-',
           SystemLog.category(e) || '-',
-          anon.scrub(compact_value(SystemLog.title(e), limit: 40)),
-          anon.scrub(compact_value(SystemLog.message(e), limit: 80))
+          compact_value(anon.scrub(SystemLog.title(e)), limit: 40),
+          compact_value(anon.scrub(SystemLog.message(e)), limit: 80)
         ]
       end
 
@@ -348,7 +349,7 @@ module UiManage
 
       rows = vpns.map do |n|
         [
-          n['name'],
+          anon.label(n['name']),
           n['vpn_type'] || n['purpose'],
           Formatter.enabled_badge(n['enabled'] != false),
           n['purpose'],
@@ -396,11 +397,11 @@ module UiManage
       zone_names = zone_names_by_network(zones)
       rows = nets.map do |n|
         [
-          n['name'],
+          anon.label(n['name']),
           n['vlan'] || (n['vlan_enabled'] == false ? 'untagged' : '-'),
           anon.scrub(n['ip_subnet'] || '-'),
           n['purpose'] || '-',
-          zone_names[n['_id']] || '-',
+          anon.scrub(zone_names[n['_id']]) || '-',
           Formatter.enabled_badge(n['enabled'] != false),
           n['dhcpd_enabled'] ? 'yes' : 'no',
           isolation_label(n),
@@ -444,7 +445,7 @@ module UiManage
       else
         rows = routes.map do |r|
           [
-            r['name'],
+            anon.label(r['name']),
             Formatter.enabled_badge(r['enabled']),
             anon.scrub(r['static-route_network'] || '-'),
             anon.scrub(r['static-route_nexthop'] || r['static-route_interface'] || '-'),
@@ -601,7 +602,7 @@ module UiManage
         [
           anon.device_name(d['name'] || d['model']),
           p['port_idx'],
-          p['name'] || '-',
+          anon.port_name(p['name']) || '-',
           p['up'] ? 'up' : 'down',
           format_speed(p['speed']),
           p['full_duplex'] == false && p['up'] ? 'half' : 'full',
