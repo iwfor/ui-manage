@@ -14,7 +14,7 @@ module UiManage
 
     # `x_`-prefixed keys are UniFi's own convention for values it stores
     # encrypted. The rest catch the fields that don't follow it.
-    SECRET_KEY = /\Ax_|password|passphrase|pre_shared|secret|private_key|psk|community|token|api_key/i
+    SECRET_KEY = /\Ax_|password|passphrase|pre_shared|secret|private_key|psk|community|token|api_key|syslog_key|tracker_seed/i
 
     def self.secret_key?(key) = key.to_s.match?(SECRET_KEY)
 

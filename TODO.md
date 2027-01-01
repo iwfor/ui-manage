@@ -612,7 +612,7 @@ Deferred:
 - [ ] How a policy refers to a firewall group, which
       `firewall_unused_group` needs before it can judge a zone controller
 - [ ] `traffic-flows`
-- [ ] Older audit checks, such as `dhcp_reservation`, and `dhcp --leases` show
+- [x] Older audit checks, such as `dhcp_reservation`, and `dhcp --leases` show
       names or addresses with `--anon`
 
 ---
@@ -638,10 +638,13 @@ Nothing blocking.
 - [ ] Confirm the shape of a system-log SECURITY entry once the controller
       has logged one: `ips_recent_detections` and `threats` read source and
       destination addresses from the legacy field names only.
-- [ ] `--anon` in `--json` mode replaces only values with a recognisable
-      shape (IPs, MACs) plus names a view registered first. `admins` now
-      registers its names; the other views' JSON output still passes SSIDs
-      and device names through.
+- [x] `--anon` let names through in many views, tables and `--json` alike.
+      `SiteNames` now reads every name in use first, and `deep_scrub` goes by
+      field name. `dhcp`, `power`, `storage`, `memory`, `cpu`, and
+      `port-forwards` had no `--anon` and silently ignored it. Every command
+      is tested against one site full of names (`test/anon_leaks_test.rb`)
+- [x] `syslog_key` and `lcm_tracker_seed` were printed by every `--json` view of
+      a device
 - [ ] Inter-VLAN restriction between IoT/guest and trusted networks — the
       most valuable check still missing (Phase 4 deferral).
 - [ ] WAN-facing management exposure, via `WAN_LOCAL` rule analysis.
